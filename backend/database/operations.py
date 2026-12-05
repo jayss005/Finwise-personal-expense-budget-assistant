@@ -88,16 +88,50 @@ def get_available_months():
     return months
 
 
+def get_transaction_by_id(transaction_id):
+    db = get_db()
+
+    row = db.execute("""
+        SELECT id, description, amount, type, category,
+               frequency, date, total_amount,
+               installment_amount, installments_total,
+               installments_paid
+        FROM transactions
+        WHERE id = ?
+    """, (transaction_id,)).fetchone()
+
+    db.close()
+
+    if not row:
+        return None
+
+    return {
+        "id": row[0],
+        "description": row[1],
+        "amount": row[2],
+        "type": row[3],
+        "category": row[4],
+        "frequency": row[5],
+        "date": row[6],
+        "total_amount": row[7],
+        "installment_amount": row[8],
+        "installments_total": row[9],
+        "installments_paid": row[10]
+    }
+
+
 def delete_transaction(transaction_id):
     db = get_db()
 
-    db.execute(
+    cursor = db.execute(
         "DELETE FROM transactions WHERE id = ?",
         (transaction_id,)
     )
 
     db.commit()
     db.close()
+
+    return cursor.rowcount > 0
 
 
 def update_transaction(transaction_id, data):
@@ -293,13 +327,15 @@ def get_financial_summary(month=None):
 def delete_goal(goal_id):
     db = get_db()
 
-    db.execute(
+    cursor = db.execute(
         "DELETE FROM goals WHERE id = ?",
         (goal_id,)
     )
 
     db.commit()
     db.close()
+
+    return cursor.rowcount > 0
 
 def reset_all_data():
     db = get_db()

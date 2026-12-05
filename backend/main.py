@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import (
     BaseModel, ConfigDict, Field, ValidationError, field_validator,
@@ -46,6 +46,7 @@ from database.operations import (
     find_goal_by_name,
     update_transaction,
     delete_transaction,
+    get_transaction_by_id,
     get_transactions,
     get_available_months,
     get_budgets,
@@ -697,7 +698,12 @@ def handle_pending_workflow(
         normalized = cleaned_reply.rstrip(".!").lower()
         if normalized in {"yes", "y", "confirm", "delete", "delete it", "ok", "okay", "sure", "proceed"}:
             pending_workflows.clear(conversation_id)
-            delete_transaction(workflow.slots["transaction_id"])
+            transaction_id = workflow.slots["transaction_id"]
+            if not delete_transaction(transaction_id):
+                return {
+                    "response": f"Transaction #{transaction_id} was not found.",
+                    "conversation_id": conversation_id,
+                }
             return {
                 "response": delete_response(),
                 "conversation_id": conversation_id,
@@ -783,14 +789,16 @@ def available_months():
 
 @app.delete("/transactions/{transaction_id}")
 def delete_transaction_api(transaction_id: int):
-    delete_transaction(transaction_id)
+    if not delete_transaction(transaction_id):
+        raise HTTPException(status_code=404, detail="Transaction not found.")
 
     return {
         "response": "Transaction deleted successfully."
     }
 @app.delete("/goals/{goal_id}")
 def delete_goal_api(goal_id: int):
-    delete_goal(goal_id)
+    if not delete_goal(goal_id):
+        raise HTTPException(status_code=404, detail="Goal not found.")
 
     return {
         "response": "Goal deleted successfully."
@@ -804,7 +812,7 @@ def update_transaction_api(transaction_id: int, data: TransactionUpdatePayload):
     )
 
     if not updated:
-        return {"error": "Transaction not found or no changes were supplied."}
+        raise HTTPException(status_code=404, detail="Transaction not found.")
 
     return {
         "response": "Transaction updated successfully."
@@ -1580,10 +1588,38 @@ def chat(request: ChatRequest):
                 "conversation_id": conversation_id,
             }
 
-        delete_transaction(transaction_id)
+        transaction = get_transaction_by_id(transaction_id)
+        if not transaction:
+            return {
+                "response": f"Transaction #{transaction_id} was not found.",
+                "conversation_id": conversation_id,
+            }
 
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="delete_confirmation",
+                original_message=request.message,
+                month=request.month,
+                slots={
+                    "transaction_id": transaction_id,
+                    "transaction": transaction,
+                },
+                missing_fields=["confirmation"],
+            ),
+        )
+
+        amount_text = format_amount(transaction["amount"])
+        description = transaction.get("description") or "No description"
+        category = transaction.get("category") or "unknown"
+        tx_date = transaction.get("date") or "unknown date"
         return {
-            "response": delete_response(),
+            "response": (
+                f"Are you sure you want to delete transaction #{transaction_id}: "
+                f"{description} ({amount_text}, {category}, {tx_date})? "
+                "Reply 'yes' to confirm or 'cancel' to keep it."
+            ),
+            "pending_workflow": "delete_confirmation",
             "conversation_id": conversation_id,
         }
 
@@ -1591,17 +1627,27 @@ def chat(request: ChatRequest):
     if intent == "update":
         transaction_id = data.get("transaction_id")
         update = data.get("update")
+        cleaned_update = (
+            {k: v for k, v in update.items() if v is not None}
+            if isinstance(update, dict)
+            else {}
+        )
 
-        if not transaction_id or not update:
+        if not transaction_id or not cleaned_update:
             return {
                 "response": "Please provide the transaction you want to update.",
                 "conversation_id": conversation_id,
             }
 
-        update_transaction(
+        updated = update_transaction(
             transaction_id,
-            update
+            cleaned_update,
         )
+        if not updated:
+            return {
+                "response": f"Transaction #{transaction_id} was not found.",
+                "conversation_id": conversation_id,
+            }
 
         return {
             "response": update_response(),

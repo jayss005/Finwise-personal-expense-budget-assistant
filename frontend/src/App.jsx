@@ -560,7 +560,7 @@ const TransactionsPage = ({
                     </p>
 
                     <p className="text-[11px] text-[#73737c] mt-0.5">
-                      {transaction.category} · {transaction.date}
+                      #{transaction.id} · {transaction.category} · {transaction.date}
                     </p>
                   </div>
 
