@@ -1,20 +1,43 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from datetime import date
+from pydantic import (
+    BaseModel, ConfigDict, Field, ValidationError, field_validator,
+    model_validator
+)
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal
 import json
 import time
-from fastapi import UploadFile, File
+import re
+import math
+from fastapi import UploadFile, File, Form
 import tempfile
 import os
+from typing import Any
+from uuid import uuid4
 
-from csv_importer import import_csv, preview_csv
+from csv_importer import import_csv, preview_csv, inspect_csv, is_duplicate
+from money_parser import (
+    extract_purchase_item,
+    extract_requested_context,
+    has_transaction_write_intent,
+    is_price_or_bare_amount_message,
+    parse_money_amount,
+)
+from pending_workflows import (
+    PENDING_WORKFLOW_TTL,
+    PendingWorkflow,
+    PendingWorkflowStore,
+    is_cancel_message,
+)
+from quick_analysis import build_quick_report, build_fallback_insights
 
 from crew import run_analyzer
 from config import get_llm
 from database.db import init_db
 from database.operations import (
     add_transaction,
+    add_transactions,
     add_budget,
     add_goal,
     delete_goal,
@@ -24,6 +47,7 @@ from database.operations import (
     update_transaction,
     delete_transaction,
     get_transactions,
+    get_available_months,
     get_budgets,
     get_goals,
     get_financial_summary
@@ -50,11 +74,122 @@ app.add_middleware(
 )   
 init_db()
 llm = get_llm()
-pending_transaction = None
+
+# Pending workflows are scoped to one browser conversation rather than shared
+# by every visitor to the API. They are intentionally short lived and are never
+# persisted as financial data.
+pending_workflows = PendingWorkflowStore(ttl=PENDING_WORKFLOW_TTL)
+
+
+class TransactionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = Field(default=None, max_length=300)
+    amount: float
+    type: Literal["income", "expense", "transfer", "refund", "saving"]
+    category: str | None = None
+    frequency: Literal["one_time", "recurring", "variable_recurring", "emi"] = "one_time"
+    date: str | None = None
+    total_amount: float | None = None
+    installment_amount: float | None = None
+    installments_total: int | None = None
+    installments_paid: int = 0
+
+    @field_validator("amount", "total_amount", "installment_amount")
+    @classmethod
+    def amounts_must_be_positive(cls, value: float | None):
+        if value is not None and value <= 0:
+            raise ValueError("Amounts must be greater than zero.")
+        return value
+
+    @field_validator("installments_total", "installments_paid")
+    @classmethod
+    def installments_cannot_be_negative(cls, value: int | None):
+        if value is not None and value < 0:
+            raise ValueError("Installments cannot be negative.")
+        return value
+
+
+class BudgetPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: str = Field(min_length=1, max_length=100)
+    amount: float | None = None
+
+    @field_validator("amount")
+    @classmethod
+    def amount_must_be_positive(cls, value: float | None):
+        if value is not None and value <= 0:
+            raise ValueError("Budget amount must be greater than zero.")
+        return value
+
+
+class GoalPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=150)
+    target: float | None = None
+    current: float | None = 0
+    deadline: str | None = None
+
+    @field_validator("target", "current")
+    @classmethod
+    def goal_amounts_cannot_be_negative(cls, value: float | None):
+        if value is not None and value < 0:
+            raise ValueError("Goal amounts cannot be negative.")
+        return value
+
+
+class TransactionUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = Field(default=None, min_length=1, max_length=300)
+    amount: float | None = None
+    category: str | None = Field(default=None, min_length=1, max_length=100)
+    frequency: Literal["one_time", "recurring", "variable_recurring", "emi"] | None = None
+
+    @field_validator("amount")
+    @classmethod
+    def updated_amount_must_be_positive(cls, value: float | None):
+        if value is not None and value <= 0:
+            raise ValueError("Amount must be greater than zero.")
+        return value
+
+    @model_validator(mode="after")
+    def requires_a_change(self):
+        if not self.model_fields_set:
+            raise ValueError("At least one transaction field must be updated.")
+        return self
+
+
+class AnalyzerPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    intent: Literal[
+        "add_transaction", "add_budget", "add_goal", "contribute_goal",
+        "analyze", "affordability", "what_if", "recurring", "goals",
+        "budget", "update", "delete", "question"
+    ]
+    transactions: list[TransactionPayload] = Field(default_factory=list)
+    budget: BudgetPayload | None = None
+    goal: GoalPayload | None = None
+    transaction_id: int | None = Field(default=None, gt=0)
+    update: TransactionUpdatePayload | None = None
+    amount: float | None = None
+    question: str | None = None
+
+    @field_validator("amount")
+    @classmethod
+    def optional_amount_must_be_positive(cls, value: float | None):
+        if value is not None and value <= 0:
+            raise ValueError("Amount must be greater than zero.")
+        return value
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=2_000)
+    month: str = None
+    conversation_id: str | None = Field(default=None, min_length=8, max_length=128)
 
 
 def transaction_needs_description(transaction):
@@ -62,6 +197,20 @@ def transaction_needs_description(transaction):
     return not description or str(description).strip().lower() in {
         "none", "null", "unknown"
     }
+
+
+def apply_explicit_income_description(transaction, user_message):
+    """Use an income label the user already stated instead of asking again."""
+    if (
+        not transaction_needs_description(transaction)
+        or transaction.get("type") != "income"
+    ):
+        return
+
+    message = user_message.lower()
+
+    if "salary" in message:
+        transaction["description"] = "Salary"
 
 
 def missing_description_question(transaction):
@@ -95,6 +244,309 @@ def parse_agent_json(result):
             return json.loads(text[start:end + 1])
 
         raise ValueError("Analyzer returned invalid JSON.")
+
+
+def validate_analyzer_payload(data):
+    """Reject malformed or unsafe model output before it reaches persistence."""
+    try:
+        return AnalyzerPayload.model_validate(data).model_dump()
+    except ValidationError as error:
+        raise ValueError("Analyzer returned invalid financial data.") from error
+
+
+def default_transaction_category(transaction_type: str | None) -> str:
+    categories = {
+        "income": "Income",
+        "expense": "Other",
+        "saving": "Savings",
+        "refund": "Refund",
+        "transfer": "Transfer",
+    }
+    return categories.get(transaction_type or "", "Other")
+
+
+def prepare_transaction(transaction: dict[str, Any]) -> dict[str, Any]:
+    if not transaction.get("category"):
+        transaction["category"] = default_transaction_category(transaction.get("type"))
+    if not transaction.get("date"):
+        transaction["date"] = str(date.today())
+    return transaction
+
+
+def finalize_and_save_transaction(transaction: dict[str, Any]) -> dict[str, Any]:
+    prepare_transaction(transaction)
+    add_transaction(transaction)
+    return transaction
+
+
+def _format_requested_context_lines(plan: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if "budgets" in plan:
+        budgets = plan["budgets"]
+        summary = plan.get("budget_summary") or {}
+        if budgets:
+            budget_parts = [
+                f"{b['category']}: {format_amount(b['spent'])} / {format_amount(b['budget'])} "
+                f"({format_amount(b['remaining'])} remaining)"
+                for b in budgets
+            ]
+            lines.append(
+                f"Budgets ({format_amount(summary.get('total_spent', 0))} spent of "
+                f"{format_amount(summary.get('total_budget', 0))}): " + "; ".join(budget_parts)
+            )
+        else:
+            lines.append("Budgets: No budgets are set yet.")
+
+    if "savings" in plan:
+        lines.append(f"Recorded savings: {format_amount(plan['savings'])}.")
+
+    if "income" in plan:
+        lines.append(f"Recorded income: {format_amount(plan['income'])}.")
+
+    if "goals" in plan:
+        goals = plan["goals"]
+        if goals:
+            goal_parts = [
+                f"{g['name']}: {format_amount(g['current'])} / {format_amount(g['target'])} "
+                f"({g['progress']}%)"
+                for g in goals
+            ]
+            lines.append("Goals: " + "; ".join(goal_parts))
+        else:
+            lines.append("Goals: No savings goals are set yet.")
+
+    return lines
+
+
+def affordability_fallback_response(plan: dict[str, Any]) -> str:
+    item_label = f"the {plan['item']}" if plan.get("item") else "this purchase"
+    verdict = "Yes, you can afford" if plan.get("affordable") else "No, you cannot afford"
+    lines = [
+        f"{verdict} {item_label} at {format_amount(plan['purchase_amount'])}. "
+        f"Your current remaining balance is {format_amount(plan['current_remaining'])}, "
+        f"which would leave {format_amount(plan['remaining_after_purchase'])} after the purchase."
+    ]
+    lines.extend(_format_requested_context_lines(plan))
+    return " ".join(lines)
+
+
+def what_if_fallback_response(plan: dict[str, Any]) -> str:
+    lines = [
+        f"Hypothetically spending {format_amount(plan['purchase_amount'])} would change your "
+        f"remaining balance from {format_amount(plan['current_remaining'])} to "
+        f"{format_amount(plan['remaining_after_purchase'])}."
+    ]
+    lines.extend(_format_requested_context_lines(plan))
+    return " ".join(lines)
+
+
+def execute_affordability_or_what_if(
+    question_type: Literal["affordability", "what_if"],
+    user_message: str,
+    amount: float,
+    month: str | None,
+    conversation_id: str,
+    *,
+    item: str | None = None,
+    requested_context: list[str] | None = None,
+) -> dict[str, Any]:
+    plan = calculate_plan(
+        question_type,
+        amount,
+        month,
+        item=item,
+        requested_context=requested_context,
+    )
+    if plan.get("no_data"):
+        return {
+            "response": (
+                "I don't have any financial data yet. "
+                "Add some transactions, budgets, or savings goals "
+                "and I'll be able to help you analyze your finances."
+            ),
+            "calculation": plan,
+            "conversation_id": conversation_id,
+        }
+
+    try:
+        response = advise(user_message, plan)
+    except Exception:
+        response = (
+            affordability_fallback_response(plan)
+            if question_type == "affordability"
+            else what_if_fallback_response(plan)
+        )
+
+    return {
+        "response": response,
+        "calculation": plan,
+        "conversation_id": conversation_id,
+    }
+
+
+def _price_clarification_response(amount: float | None, conversation_id: str) -> dict[str, Any]:
+    amount_text = f" ({format_amount(amount)})" if amount else ""
+    return {
+        "response": (
+            f"I saw the amount{amount_text}, but there is no active purchase check or pending "
+            "transaction. If you want to check affordability, ask something like 'Can I afford a "
+            "₹1,50,000 laptop?'. If you want to record a transaction, include what happened "
+            "(for example, 'I spent ₹500 on food')."
+        ),
+        "conversation_id": conversation_id,
+    }
+
+
+def handle_pending_workflow(
+    workflow: PendingWorkflow,
+    reply: str,
+    conversation_id: str,
+) -> dict[str, Any]:
+    cleaned_reply = reply.strip()
+
+    if is_cancel_message(cleaned_reply):
+        pending_workflows.clear(conversation_id)
+        if workflow.kind == "transaction_description":
+            msg = "Okay, I did not record that transaction."
+        elif workflow.kind == "delete_confirmation":
+            msg = "Okay, I did not delete that transaction."
+        else:
+            msg = "Okay, I cancelled that request."
+        return {
+            "response": msg,
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind == "transaction_description":
+        transaction = dict(workflow.slots["transaction"])
+        if not cleaned_reply:
+            return {
+                "response": missing_description_question(transaction),
+                "awaiting_transaction_description": True,
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        pending_workflows.clear(conversation_id)
+        transaction["description"] = cleaned_reply
+        finalize_and_save_transaction(transaction)
+        return {
+            "response": transaction_response(transaction),
+            "transactions_added": 1,
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind in {"affordability_amount", "what_if_amount"}:
+        amount = parse_money_amount(cleaned_reply)
+        if amount is None:
+            return {
+                "response": (
+                    "Please provide a single valid positive amount "
+                    "(for example: 150000, ₹1,50,000, or 1.5 lakh), "
+                    "or say 'cancel' to start over."
+                ),
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        pending_workflows.clear(conversation_id)
+        item = workflow.slots.get("item") or extract_purchase_item(cleaned_reply)
+        requested_context = list(
+            dict.fromkeys([
+                *(workflow.slots.get("requested_context") or []),
+                *extract_requested_context(cleaned_reply),
+            ])
+        )
+        question_type: Literal["affordability", "what_if"] = (
+            "affordability" if workflow.kind == "affordability_amount" else "what_if"
+        )
+        item_clause = f"Item: {item}, " if item else ""
+        effective_question = (
+            f"{workflow.original_message} "
+            f"({item_clause}Purchase amount: {format_amount(amount)})"
+        )
+        return execute_affordability_or_what_if(
+            question_type,
+            effective_question,
+            amount,
+            workflow.month,
+            conversation_id,
+            item=item,
+            requested_context=requested_context,
+        )
+
+    if workflow.kind == "budget_amount":
+        amount = parse_money_amount(cleaned_reply)
+        if amount is None:
+            return {
+                "response": (
+                    "Please provide a single valid positive budget amount, "
+                    "or say 'cancel' to start over."
+                ),
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        pending_workflows.clear(conversation_id)
+        category = workflow.slots["category"]
+        add_budget(category, amount)
+        return {
+            "response": budget_response({"category": category, "amount": amount}),
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind == "goal_target":
+        target = parse_money_amount(cleaned_reply)
+        if target is None:
+            return {
+                "response": (
+                    "Please provide a single valid positive target amount, "
+                    "or say 'cancel' to start over."
+                ),
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        pending_workflows.clear(conversation_id)
+        goal = dict(workflow.slots["goal"])
+        goal["target"] = target
+        add_goal(
+            goal["name"],
+            target,
+            goal.get("current") or 0,
+            goal.get("deadline"),
+        )
+        return {
+            "response": goal_response(goal),
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind == "delete_confirmation":
+        normalized = cleaned_reply.rstrip(".!").lower()
+        if normalized in {"yes", "y", "confirm", "delete", "delete it", "ok", "okay", "sure", "proceed"}:
+            pending_workflows.clear(conversation_id)
+            delete_transaction(workflow.slots["transaction_id"])
+            return {
+                "response": delete_response(),
+                "conversation_id": conversation_id,
+            }
+        if normalized in {"no", "n", "stop", "don't", "do not", "keep", "keep it"}:
+            pending_workflows.clear(conversation_id)
+            return {
+                "response": "Okay, I did not delete that transaction.",
+                "conversation_id": conversation_id,
+            }
+        return {
+            "response": "Please reply 'yes' to confirm deleting the transaction, or 'cancel' to keep it.",
+            "pending_workflow": workflow.kind,
+            "conversation_id": conversation_id,
+        }
+
+    pending_workflows.clear(conversation_id)
+    return {
+        "response": "I cleared that pending request. Please try asking again.",
+        "conversation_id": conversation_id,
+    }
     
 def advise(message, plan):
 
@@ -115,9 +567,9 @@ def advise(message, plan):
 
     return str(crew.kickoff())
 
-def handle_plan_response(message, plan):
+def handle_plan_response(message, plan, conversation_id=None):
     if plan.get("no_data"):
-        return {
+        payload = {
             "response": (
                 "I don't have any financial data yet. "
                 "Add some transactions, budgets, or savings goals "
@@ -125,21 +577,37 @@ def handle_plan_response(message, plan):
             ),
             "plan": plan
         }
+        if conversation_id:
+            payload["conversation_id"] = conversation_id
+        return payload
 
-    response = advise(message, plan)
+    try:
+        response = advise(message, plan)
+    except Exception:
+        response = (
+            "Your financial figures have been calculated, but I couldn't "
+            "generate an explanation right now. Please try again shortly."
+        )
 
-    return {
+    payload = {
         "response": response,
         "plan": plan
     }
+    if conversation_id:
+        payload["conversation_id"] = conversation_id
+    return payload
 
 @app.get("/summary")
-def summary():
-    return get_financial_summary()
+def summary(month: str = None):
+    return get_financial_summary(month)
 
 @app.get("/transactions")
 def transactions():
     return get_transactions()
+
+@app.get("/available-months")
+def available_months():
+    return get_available_months()
 
 @app.delete("/transactions/{transaction_id}")
 def delete_transaction_api(transaction_id: int):
@@ -157,8 +625,14 @@ def delete_goal_api(goal_id: int):
     }
 
 @app.put("/transactions/{transaction_id}")
-def update_transaction_api(transaction_id: int, data: dict):
-    update_transaction(transaction_id, data)
+def update_transaction_api(transaction_id: int, data: TransactionUpdatePayload):
+    updated = update_transaction(
+        transaction_id,
+        data.model_dump(exclude_unset=True)
+    )
+
+    if not updated:
+        return {"error": "Transaction not found or no changes were supplied."}
 
     return {
         "response": "Transaction updated successfully."
@@ -197,6 +671,425 @@ async def preview_csv_api(file: UploadFile = File(...)):
     finally:
         os.remove(temp_path)
 
+
+@app.post("/quick-analysis/preview")
+async def quick_analysis_preview_api(
+    file: UploadFile = File(...),
+    amount_direction: str = Form("auto")
+):
+    """Read a statement for review without adding anything to SQLite."""
+    if not file.filename.lower().endswith(".csv"):
+        return {
+            "error": "Quick Analysis currently supports CSV files only."
+        }
+
+    contents = await file.read()
+
+    with tempfile.NamedTemporaryFile(
+        delete=False,
+        suffix=".csv"
+    ) as temp:
+        temp.write(contents)
+        temp_path = temp.name
+
+    try:
+        result = preview_csv(
+            temp_path,
+            amount_direction=amount_direction,
+            quick_analysis=True,
+        )
+        result["analysis_transactions"] = (
+            result["transactions"] + result["duplicate_transactions"]
+        )
+        result["validation"] = inspect_csv(temp_path)
+        result["amount_direction"] = amount_direction
+        result["read_only"] = True
+        return result
+    finally:
+        os.remove(temp_path)
+
+
+@app.post("/quick-analysis/report")
+def quick_analysis_report(payload: dict):
+    transactions = payload.get("transactions", [])
+
+    if not isinstance(transactions, list) or not transactions:
+        return {"error": "Upload a statement with at least one readable transaction first."}
+
+    return build_quick_report(transactions)
+
+
+@app.post("/quick-analysis/insights")
+def quick_analysis_insights(payload: dict):
+    report = payload.get("report")
+
+    if not isinstance(report, dict) or not report.get("transaction_count"):
+        return {"error": "Generate a statement report before requesting insights."}
+
+    prompt = (
+        "Review this uploaded bank-statement report. Give 3-4 concise, useful "
+        "insights about cash flow, the largest spending area, and recurring costs "
+        "only when the calculated data supports them. State that this is based on "
+        "the uploaded statement and has not been imported."
+    )
+
+    try:
+        return {
+            "insights": advise(prompt, report),
+            "source": "advisor"
+        }
+    except Exception:
+        return {
+            "insights": build_fallback_insights(report),
+            "source": "local_fallback"
+        }
+
+
+def statement_question_amount(message):
+    match = re.search(r"(?:₹|rs\.?\s*)?\s*([\d,]+(?:\.\d+)?)", message, re.IGNORECASE)
+
+    if not match:
+        return None
+
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def statement_goal_details(message):
+    months_match = re.search(r"(\d+)\s*months?", message, re.IGNORECASE)
+    if not months_match:
+        return None
+
+    target = None
+    lakh_match = re.search(r"(?:₹|rs\.?\s*)?([\d,.]+)\s*lakh", message, re.IGNORECASE)
+    crore_match = re.search(r"(?:₹|rs\.?\s*)?([\d,.]+)\s*crore", message, re.IGNORECASE)
+
+    try:
+        if crore_match:
+            target = float(crore_match.group(1).replace(",", "")) * 10_000_000
+        elif lakh_match:
+            target = float(lakh_match.group(1).replace(",", "")) * 100_000
+        else:
+            amounts = [
+                float(value.replace(",", ""))
+                for value in re.findall(
+                    r"(?:₹|rs\.?\s*)?\s*(\d[\d,]*(?:\.\d+)?)",
+                    message,
+                    re.IGNORECASE
+                )
+            ]
+            target = max(amounts) if amounts else None
+    except ValueError:
+        return None
+
+    months = int(months_match.group(1))
+    if not target or months <= 0:
+        return None
+
+    return {"target": target, "months": months}
+
+
+def statement_format_amount(amount):
+    sign = "-" if amount < 0 else ""
+    number = f"{abs(amount):.0f}"
+
+    if len(number) <= 3:
+        return f"{sign}₹{number}"
+
+    last_three = number[-3:]
+    remaining = number[:-3]
+    groups = []
+    while remaining:
+        groups.append(remaining[-2:])
+        remaining = remaining[:-2]
+
+    return f"{sign}₹{','.join(reversed(groups))},{last_three}"
+
+
+def build_statement_goal_plan(report, goal):
+    periods = max(1, len(report.get("monthly_breakdown", [])))
+    current_balance = report["available_balance"]
+    remaining_target = max(goal["target"] - max(current_balance, 0), 0)
+    required_monthly_saving = remaining_target / goal["months"]
+    average_monthly_surplus = current_balance / periods
+    monthly_gap = max(required_monthly_saving - average_monthly_surplus, 0)
+    months_at_current_rate = (
+        math.ceil(remaining_target / average_monthly_surplus)
+        if average_monthly_surplus > 0 else None
+    )
+
+    return {
+        "statement_goal_target": goal["target"],
+        "statement_goal_months": goal["months"],
+        "statement_goal_remaining": remaining_target,
+        "current_statement_balance": current_balance,
+        "required_monthly_saving": required_monthly_saving,
+        "average_monthly_surplus": average_monthly_surplus,
+        "monthly_gap": monthly_gap,
+        "months_at_current_rate": months_at_current_rate,
+        "feasible": average_monthly_surplus >= required_monthly_saving,
+    }
+
+
+def statement_goal_fallback(plan):
+    feasibility = "is feasible" if plan["feasible"] else "is not feasible"
+    timeline = (
+        f" At the current rate, it would take roughly {plan['months_at_current_rate']} months."
+        if plan["months_at_current_rate"] else " The statement does not show a positive monthly surplus to fund it."
+    )
+
+    return (
+        f"Based on this uploaded statement, a {statement_format_amount(plan['statement_goal_target'])} "
+        f"goal in {plan['statement_goal_months']} months {feasibility}. After the "
+        f"calculated statement balance of {statement_format_amount(plan['current_statement_balance'])}, "
+        f"you would need to set aside {statement_format_amount(plan['required_monthly_saving'])} per month. "
+        f"Your average monthly surplus is {statement_format_amount(plan['average_monthly_surplus'])}, "
+        f"leaving a monthly gap of {statement_format_amount(plan['monthly_gap'])}.{timeline}\n\n"
+        "Practical options:\n"
+        "- Extend the purchase timeline to match a sustainable monthly saving amount.\n"
+        "- Reduce the target price or build a smaller initial payment first.\n"
+        "- Close the monthly gap through verified extra income or lower discretionary spending before committing.\n"
+        "- If considering financing, separately check the total borrowing cost and monthly repayment against your cash flow."
+    )
+
+
+def statement_purchase_months(message):
+    if "next month" in message.lower():
+        return 1
+
+    match = re.search(r"(?:in|within|after)\s+(\d+)\s*months?", message, re.IGNORECASE)
+    return int(match.group(1)) if match else 0
+
+
+def build_statement_purchase_plan(report, amount, months):
+    periods = max(1, len(report.get("monthly_breakdown", [])))
+    monthly_surplus = report["available_balance"] / periods
+    projected_balance = report["available_balance"] + (monthly_surplus * months)
+    shortfall = max(amount - projected_balance, 0)
+    additional_months_needed = (
+        math.ceil(shortfall / monthly_surplus)
+        if shortfall > 0 and monthly_surplus > 0 else 0
+    )
+
+    return {
+        "statement_purchase_amount": amount,
+        "statement_purchase_months": months,
+        "current_statement_balance": report["available_balance"],
+        "average_monthly_surplus": monthly_surplus,
+        "projected_balance": projected_balance,
+        "purchase_shortfall": shortfall,
+        "additional_months_needed": additional_months_needed,
+        "feasible": projected_balance >= amount,
+    }
+
+
+def statement_purchase_fallback(plan):
+    timeframe = (
+        f"in {plan['statement_purchase_months']} month(s)"
+        if plan["statement_purchase_months"] else "at present"
+    )
+
+    if plan["feasible"]:
+        return (
+            f"Based on this uploaded statement, the {statement_format_amount(plan['statement_purchase_amount'])} "
+            f"purchase is feasible {timeframe}. Your projected "
+            f"balance is {statement_format_amount(plan['projected_balance'])}, using the current "
+            f"average monthly surplus of {statement_format_amount(plan['average_monthly_surplus'])}."
+        )
+
+    delay = (
+        f" Postponing it by about {plan['additional_months_needed']} additional month(s) at the same saving rate could close the gap."
+        if plan["additional_months_needed"] else ""
+    )
+    return (
+        f"Based on this uploaded statement, the {statement_format_amount(plan['statement_purchase_amount'])} "
+        f"purchase is not feasible {timeframe}. Your projected "
+        f"balance by then is {statement_format_amount(plan['projected_balance'])}, leaving a shortfall "
+        f"of {statement_format_amount(plan['purchase_shortfall'])}.{delay}\n\n"
+        "Practical options:\n"
+        "- Delay the purchase until the projected balance covers the cost.\n"
+        "- Consider a lower-priced configuration or reduce the purchase target.\n"
+        "- Increase the planned monthly surplus through verified extra income or lower discretionary spending."
+    )
+
+
+def statement_question_fallback(intent, amount, report):
+    balance = report["available_balance"]
+
+    if intent in {"affordability", "what_if"} and amount is not None:
+        after_purchase = balance - amount
+        if intent == "affordability":
+            status = "within" if after_purchase >= 0 else "above"
+            return (
+                "Based on this uploaded statement, your calculated available "
+                f"balance is {format_amount(balance)}. A {format_amount(amount)} "
+                f"purchase would leave {format_amount(after_purchase)}, so it is "
+                f"{status} this statement's available balance."
+            )
+
+        return (
+            "Based on this uploaded statement, spending "
+            f"{format_amount(amount)} would change the calculated available balance "
+            f"from {format_amount(balance)} to {format_amount(after_purchase)}."
+        )
+
+    return (
+        "Based on this uploaded statement, the calculated available balance is "
+        f"{format_amount(balance)}, with {format_amount(report['expenses'])} "
+        "in recorded expenses."
+    )
+
+
+@app.post("/quick-analysis/question")
+def quick_analysis_question(payload: dict):
+    question = str(payload.get("question", "")).strip()
+    report = payload.get("report")
+
+    if not question:
+        return {"error": "Enter a question about this statement."}
+
+    if not isinstance(report, dict) or not report.get("transaction_count"):
+        return {"error": "Generate a statement report before asking a question."}
+
+    goal = statement_goal_details(question)
+    if goal:
+        plan = dict(report)
+        goal_plan = build_statement_goal_plan(report, goal)
+        plan.update(goal_plan)
+        plan["analysis_scope"] = "uploaded statement only; these transactions are not imported"
+
+        try:
+            response = advise(
+                f"{question}\n\nCreate a practical feasibility plan using the calculated statement goal data.",
+                plan
+            )
+            source = "advisor"
+        except Exception:
+            response = statement_goal_fallback(goal_plan)
+            source = "local_fallback"
+
+        return {"response": response, "source": source, "goal_plan": goal_plan}
+
+    purchase_amount = statement_question_amount(question)
+    purchase_months = statement_purchase_months(question)
+    if "afford" in question.lower() and purchase_amount:
+        plan = dict(report)
+        purchase_plan = build_statement_purchase_plan(
+            report,
+            purchase_amount,
+            purchase_months
+        )
+        plan.update(purchase_plan)
+        plan["analysis_scope"] = "uploaded statement only; these transactions are not imported"
+
+        try:
+            response = advise(
+                f"{question}\n\nCreate a practical purchase-feasibility answer using the calculated statement data.",
+                plan
+            )
+            source = "advisor"
+        except Exception:
+            response = statement_purchase_fallback(purchase_plan)
+            source = "local_fallback"
+
+        return {
+            "response": response,
+            "source": source,
+            "purchase_plan": purchase_plan
+        }
+
+    intent = "analyze"
+    amount = None
+
+    try:
+        analysis = parse_agent_json(run_analyzer(question, llm))
+        intent = analysis.get("intent", intent)
+        amount = analysis.get("amount")
+    except Exception:
+        lower_question = question.lower()
+        if "afford" in lower_question:
+            intent = "affordability"
+        elif "what happens" in lower_question or "if i spend" in lower_question:
+            intent = "what_if"
+
+    if intent in {"affordability", "what_if"} and amount is None:
+        amount = statement_question_amount(question)
+
+    if intent in {"affordability", "what_if"} and amount is None:
+        return {"error": "Please include the purchase amount in your question."}
+
+    plan = dict(report)
+    plan["analysis_scope"] = "uploaded statement only; these transactions are not imported"
+
+    if intent in {"affordability", "what_if"}:
+        plan.update({
+            "purchase_amount": amount,
+            "remaining": report["available_balance"],
+            "remaining_after_purchase": report["available_balance"] - amount,
+            "affordable": report["available_balance"] >= amount,
+        })
+
+    try:
+        response = advise(
+            f"{question}\n\nAnswer only from this uploaded statement. It has not been imported.",
+            plan
+        )
+        source = "advisor"
+    except Exception:
+        response = statement_question_fallback(intent, amount, report)
+        source = "local_fallback"
+
+    return {"response": response, "source": source}
+
+
+@app.post("/quick-analysis/import")
+def quick_analysis_import(payload: dict):
+    transactions = payload.get("transactions", [])
+
+    if not isinstance(transactions, list) or not transactions:
+        return {"error": "There are no new statement transactions to import."}
+
+    existing = get_transactions()
+    imported = 0
+    duplicates = 0
+
+    for transaction in transactions:
+        try:
+            amount = abs(float(transaction.get("amount", 0)))
+        except (TypeError, ValueError):
+            continue
+
+        transaction_type = transaction.get("type")
+        if amount == 0 or transaction_type not in {
+            "income", "expense", "saving", "refund", "transfer"
+        }:
+            continue
+
+        normalized = {
+            "description": str(transaction.get("description") or "Unlabelled transaction"),
+            "amount": amount,
+            "type": transaction_type,
+            "category": str(transaction.get("category") or "Other"),
+            "frequency": transaction.get("frequency") or "one_time",
+            "date": transaction.get("date"),
+            "total_amount": transaction.get("total_amount"),
+            "installment_amount": transaction.get("installment_amount"),
+            "installments_total": transaction.get("installments_total"),
+            "installments_paid": transaction.get("installments_paid", 0),
+        }
+
+        if is_duplicate(normalized, existing):
+            duplicates += 1
+            continue
+
+        add_transaction(normalized)
+        existing.append(normalized)
+        imported += 1
+
+    return {"imported": imported, "duplicates": duplicates}
+
 @app.post("/import-csv")
 async def import_csv_api(file: UploadFile = File(...)):
 
@@ -232,108 +1125,133 @@ def reset():
 
 @app.post("/chat")
 def chat(request: ChatRequest):
-    global pending_transaction
+    conversation_id = request.conversation_id or str(uuid4())
+    active_workflow = pending_workflows.get(conversation_id)
 
-    if pending_transaction:
-        reply = request.message.strip()
+    if active_workflow is not None:
+        return handle_pending_workflow(
+            active_workflow,
+            request.message,
+            conversation_id,
+        )
 
-        if reply.lower() in {"cancel", "never mind", "nevermind"}:
-            pending_transaction = None
-            return {"response": "Okay, I did not record that transaction."}
-
-        pending_transaction["description"] = reply
-        if not pending_transaction.get("category"):
-            transaction_type = pending_transaction.get("type")
-
-            if transaction_type == "income":
-                pending_transaction["category"] = "Income"
-            elif transaction_type == "expense":
-                pending_transaction["category"] = "Other"
-            elif transaction_type == "saving":
-                pending_transaction["category"] = "Savings"
-            elif transaction_type == "refund":
-                pending_transaction["category"] = "Refund"
-            elif transaction_type == "transfer":
-                pending_transaction["category"] = "Transfer"
-
-        if not pending_transaction.get("date"):
-            pending_transaction["date"] = str(date.today())
-
-        add_transaction(pending_transaction)
-        response = transaction_response(pending_transaction)
-        pending_transaction = None
-
+    if is_cancel_message(request.message):
         return {
-            "response": response,
-            "transactions_added": 1
+            "response": "There is no active request to cancel. How can I help you?",
+            "conversation_id": conversation_id,
         }
+
+    if is_price_or_bare_amount_message(request.message):
+        return _price_clarification_response(
+            parse_money_amount(request.message),
+            conversation_id,
+        )
 
     request_started_at = time.perf_counter()
 
-    result = run_analyzer(
-        request.message,
-        llm
-    )
+    try:
+        result = run_analyzer(
+            request.message,
+            llm
+        )
+        data = validate_analyzer_payload(parse_agent_json(result))
+    except Exception:
+        return {
+            "response": (
+                "I couldn't safely understand that request right now. "
+                "Please try again with the amount and description included."
+            ),
+            "conversation_id": conversation_id
+        }
 
     print(
         f"Analyzer finished in {time.perf_counter() - request_started_at:.2f}s",
         flush=True
     )
 
-    data = parse_agent_json(result)
-
     intent = data.get("intent")
+    if intent in {"question", "analyze"} and re.search(
+        r"\b(?:can|could|would|if)\s+i\s+afford\b|\bam\s+i\s+able\s+to\s+afford\b|\baffordability\b",
+        request.message,
+        re.IGNORECASE,
+    ):
+        intent = "affordability"
 
     # TRANSACTION
     if intent == "add_transaction":
+        if is_price_or_bare_amount_message(request.message):
+            return _price_clarification_response(
+                parse_money_amount(request.message),
+                conversation_id,
+            )
+
         transactions = data.get("transactions", [])
 
         if not transactions:
             return {
-                "response": "I couldn't find a transaction to add."
+                "response": "I couldn't find a transaction to add.",
+                "conversation_id": conversation_id,
             }
 
-        if len(transactions) == 1 and transaction_needs_description(transactions[0]):
-            pending_transaction = transactions[0]
-            return {
-                "response": missing_description_question(pending_transaction),
-                "awaiting_transaction_description": True
-            }
-
-        added_transactions = []
+        if not has_transaction_write_intent(request.message) and all(
+            transaction_needs_description(t) for t in transactions
+        ):
+            return _price_clarification_response(
+                parse_money_amount(request.message),
+                conversation_id,
+            )
 
         for transaction in transactions:
+            apply_explicit_income_description(
+                transaction,
+                request.message
+            )
 
-            if not transaction.get("category"):
-                transaction_type = transaction.get("type")
+        if len(transactions) == 1 and transaction_needs_description(transactions[0]):
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="transaction_description",
+                    original_message=request.message,
+                    month=request.month,
+                    slots={"transaction": transactions[0]},
+                    missing_fields=["description"],
+                ),
+            )
+            return {
+                "response": missing_description_question(transactions[0]),
+                "awaiting_transaction_description": True,
+                "pending_workflow": "transaction_description",
+                "conversation_id": conversation_id
+            }
 
-                if transaction_type == "income":
-                    transaction["category"] = "Income"
-                elif transaction_type == "expense":
-                    transaction["category"] = "Other"
-                elif transaction_type == "saving":
-                    transaction["category"] = "Savings"
-                elif transaction_type == "refund":
-                    transaction["category"] = "Refund"
-                elif transaction_type == "transfer":
-                    transaction["category"] = "Transfer"
+        if any(transaction_needs_description(t) for t in transactions):
+            return {
+                "response": (
+                    "One or more transactions are missing a description. "
+                    "Please resend your message with a description for each transaction."
+                ),
+                "transactions_added": 0,
+                "conversation_id": conversation_id,
+            }
 
-            if not transaction.get("date"):
-                transaction["date"] = str(date.today())
-
-            add_transaction(transaction)
-            added_transactions.append(transaction)
+        added_transactions = [
+            prepare_transaction(transaction)
+            for transaction in transactions
+        ]
+        add_transactions(added_transactions)
 
         if len(added_transactions) == 1:
             transaction = added_transactions[0]
 
             return {
                 "response": transaction_response(transaction),
-                "transactions_added": 1
+                "transactions_added": 1,
+                "conversation_id": conversation_id,
             }
 
         descriptions = ", ".join(
-            t.get("description", "transaction")
+            t.get("description") or "transaction"
             for t in added_transactions
         )
 
@@ -342,21 +1260,35 @@ def chat(request: ChatRequest):
                 f"Done. {len(added_transactions)} transactions "
                 f"have been recorded: {descriptions}."
             ),
-            "transactions_added": len(added_transactions)
+            "transactions_added": len(added_transactions),
+            "conversation_id": conversation_id,
         }
 
     # BUDGET
     if intent == "add_budget":
         budget = data.get("budget")
 
-        if not budget:
+        if not budget or not budget.get("category"):
             return {
-                "response": "Please provide the budget category and amount."
+                "response": "Please provide the budget category and amount.",
+                "conversation_id": conversation_id,
             }
 
-        if not budget.get("category") or budget.get("amount") is None:
+        if budget.get("amount") is None:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="budget_amount",
+                    original_message=request.message,
+                    month=request.month,
+                    slots={"category": budget["category"]},
+                    missing_fields=["amount"],
+                ),
+            )
             return {
-                "response": "Please provide the budget category and amount."
+                "response": f"What budget amount would you like to set for {budget['category']}?",
+                "pending_workflow": "budget_amount",
+                "conversation_id": conversation_id,
             }
 
         add_budget(
@@ -365,21 +1297,35 @@ def chat(request: ChatRequest):
         )
 
         return {
-            "response": budget_response(budget)
+            "response": budget_response(budget),
+            "conversation_id": conversation_id,
         }
 
     # GOAL
     if intent == "add_goal":
         goal = data.get("goal")
 
-        if not goal:
+        if not goal or not goal.get("name"):
             return {
-                "response": "Please provide the goal and target amount."
+                "response": "Please provide the goal and target amount.",
+                "conversation_id": conversation_id,
             }
 
-        if not goal.get("name") or goal.get("target") is None:
+        if goal.get("target") is None:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="goal_target",
+                    original_message=request.message,
+                    month=request.month,
+                    slots={"goal": goal},
+                    missing_fields=["target"],
+                ),
+            )
             return {
-                "response": "Please provide the goal name and target amount."
+                "response": f"What is your target amount for the {goal['name']} goal?",
+                "pending_workflow": "goal_target",
+                "conversation_id": conversation_id,
             }
 
         add_goal(
@@ -390,20 +1336,24 @@ def chat(request: ChatRequest):
         )
 
         return {
-            "response": goal_response(goal)
+            "response": goal_response(goal),
+            "conversation_id": conversation_id,
         }
+
     # GOAL CONTRIBUTION
     if intent == "contribute_goal":
         goal = data.get("goal")
 
         if not goal:
             return {
-                "response": "Please provide the goal and amount."
+                "response": "Please provide the goal and amount.",
+                "conversation_id": conversation_id,
             }
 
         if not goal.get("name") or goal.get("current") is None:
             return {
-                "response": "Please provide the goal name and amount saved."
+                "response": "Please provide the goal name and amount saved.",
+                "conversation_id": conversation_id,
             }
 
         existing_goal = find_goal_by_name(goal["name"])
@@ -413,7 +1363,8 @@ def chat(request: ChatRequest):
                 "response": (
                     f"I couldn't find a goal named "
                     f"'{goal['name']}'. Please create the goal first."
-                )
+                ),
+                "conversation_id": conversation_id,
             }
 
         amount = goal["current"]
@@ -431,8 +1382,9 @@ def chat(request: ChatRequest):
                 f"{existing_goal['name']} goal. "
                 f"You have now saved ₹{new_current:,.0f} "
                 f"out of ₹{existing_goal['target']:,.0f}."
-            )
-    }
+            ),
+            "conversation_id": conversation_id,
+        }
 
     # DELETE
     if intent == "delete":
@@ -440,13 +1392,15 @@ def chat(request: ChatRequest):
 
         if not transaction_id:
             return {
-                "response": "Please provide the transaction you want to delete."
+                "response": "Please provide the transaction you want to delete.",
+                "conversation_id": conversation_id,
             }
 
         delete_transaction(transaction_id)
 
         return {
-            "response": delete_response()
+            "response": delete_response(),
+            "conversation_id": conversation_id,
         }
 
     # UPDATE
@@ -456,7 +1410,8 @@ def chat(request: ChatRequest):
 
         if not transaction_id or not update:
             return {
-                "response": "Please provide the transaction you want to update."
+                "response": "Please provide the transaction you want to update.",
+                "conversation_id": conversation_id,
             }
 
         update_transaction(
@@ -465,82 +1420,118 @@ def chat(request: ChatRequest):
         )
 
         return {
-            "response": update_response()
+            "response": update_response(),
+            "conversation_id": conversation_id,
         }
 
     # ANALYSIS
     if intent == "recurring":
-        plan = calculate_plan("recurring")
+        plan = calculate_plan("recurring", month=request.month)
 
         return handle_plan_response(
             request.message,
-            plan
+            plan,
+            conversation_id=conversation_id,
         )
 
     if intent == "goals":
-        plan = calculate_plan("goals")
+        plan = calculate_plan("goals", month=request.month)
 
         return handle_plan_response(
             request.message,
-            plan
+            plan,
+            conversation_id=conversation_id,
         )
 
     if intent == "budget":
-        plan = calculate_plan("budget")
+        plan = calculate_plan("budget", month=request.month)
 
         return handle_plan_response(
             request.message,
-            plan
+            plan,
+            conversation_id=conversation_id,
         )
 
     if intent == "affordability":
-        amount = data.get("amount")
+        parsed_amount = parse_money_amount(request.message)
+        amount = parsed_amount if parsed_amount is not None else data.get("amount")
+        item = extract_purchase_item(request.message)
+        requested_context = extract_requested_context(request.message)
 
         if amount is None:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="affordability_amount",
+                    original_message=request.message,
+                    month=request.month,
+                    slots={
+                        "item": item,
+                        "requested_context": requested_context,
+                    },
+                    missing_fields=["amount"],
+                ),
+            )
+            prompt_text = (
+                f"What is the price of the {item}?"
+                if item
+                else "Please provide the purchase amount."
+            )
             return {
-                "response": "Please provide the purchase amount."
+                "response": prompt_text,
+                "awaiting_affordability_amount": True,
+                "pending_workflow": "affordability_amount",
+                "conversation_id": conversation_id,
             }
 
-        plan = calculate_plan(
+        return execute_affordability_or_what_if(
             "affordability",
-            amount
-        )
-
-        response = advise(
             request.message,
-            plan
+            amount,
+            request.month,
+            conversation_id,
+            item=item,
+            requested_context=requested_context,
         )
-
-        return {
-            "response": response,
-            "calculation": plan
-        }
 
     if intent == "what_if":
-        amount = data.get("amount")
+        parsed_amount = parse_money_amount(request.message)
+        amount = parsed_amount if parsed_amount is not None else data.get("amount")
+        item = extract_purchase_item(request.message)
+        requested_context = extract_requested_context(request.message)
 
         if amount is None:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="what_if_amount",
+                    original_message=request.message,
+                    month=request.month,
+                    slots={
+                        "item": item,
+                        "requested_context": requested_context,
+                    },
+                    missing_fields=["amount"],
+                ),
+            )
             return {
-                "response": "Please provide the purchase amount."
+                "response": "What amount would you like me to use for this what-if calculation?",
+                "pending_workflow": "what_if_amount",
+                "conversation_id": conversation_id,
             }
 
-        plan = calculate_plan(
+        return execute_affordability_or_what_if(
             "what_if",
-            amount
-        )
-
-        response = advise(
             request.message,
-            plan
+            amount,
+            request.month,
+            conversation_id,
+            item=item,
+            requested_context=requested_context,
         )
-
-        return {
-            "response": response,
-            "calculation": plan
-        }
 
     print("Starting financial calculations", flush=True)
-    plan = calculate_plan("analyze")
+    plan = calculate_plan("analyze", month=request.month)
     print(
         f"Financial calculations finished in "
         f"{time.perf_counter() - request_started_at:.2f}s",
@@ -549,7 +1540,8 @@ def chat(request: ChatRequest):
 
     response = handle_plan_response(
         request.message,
-        plan
+        plan,
+        conversation_id=conversation_id,
     )
     print(
         f"Advisor finished in {time.perf_counter() - request_started_at:.2f}s",

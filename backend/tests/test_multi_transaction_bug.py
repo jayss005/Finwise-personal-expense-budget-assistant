@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import csv_importer  # noqa: E402
+import database.db as db_module  # noqa: E402
+import database.operations as operations  # noqa: E402
+import main  # noqa: E402
+from database.operations import add_transaction, get_transactions  # noqa: E402
+
+
+class _FailingSecondInsertConnection:
+    def __init__(self, conn: sqlite3.Connection, state: dict[str, int]) -> None:
+        self._conn = conn
+        self._state = state
+
+    def execute(self, sql: str, params=()):
+        if "INSERT INTO transactions" in sql:
+            self._state["inserts"] += 1
+            if self._state["inserts"] == 2:
+                raise sqlite3.OperationalError("simulated insert failure")
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+
+class MultiTransactionBugTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp_dir = tempfile.TemporaryDirectory()
+        self._original_db = db_module.DB
+        self.db_path = os.path.join(self._temp_dir.name, "test_finance.db")
+        db_module.DB = self.db_path
+        db_module.init_db()
+        main.pending_workflows.clear_all()
+        self.client = TestClient(main.app)
+
+    def tearDown(self) -> None:
+        main.pending_workflows.clear_all()
+        db_module.DB = self._original_db
+        self._temp_dir.cleanup()
+
+    def test_multi_transaction_with_null_description_saves_nothing_and_asks_to_resend(
+        self,
+    ) -> None:
+        payload = {
+            "intent": "add_transaction",
+            "transactions": [
+                {
+                    "description": "Coffee",
+                    "amount": 200,
+                    "type": "expense",
+                    "category": "Food",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": None,
+                    "amount": 500,
+                    "type": "expense",
+                    "category": "Transport",
+                    "date": "2026-11-15",
+                },
+            ],
+        }
+
+        with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
+            res = self.client.post(
+                "/chat",
+                json={"message": "Spent 200 on coffee and 500 on something"},
+            )
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(len(get_transactions()), 0)
+        self.assertEqual(body.get("transactions_added", 0), 0)
+        self.assertIn("resend", body["response"].lower())
+
+    def test_multi_transaction_rollback_on_failure(self) -> None:
+        payload = {
+            "intent": "add_transaction",
+            "transactions": [
+                {
+                    "description": "Coffee",
+                    "amount": 200,
+                    "type": "expense",
+                    "category": "Food",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": "Lunch",
+                    "amount": 500,
+                    "type": "expense",
+                    "category": "Food",
+                    "date": "2026-11-15",
+                },
+            ],
+        }
+
+        real_get_db = db_module.get_db
+        state = {"inserts": 0}
+        opened_conns = []
+
+        def fake_get_db():
+            conn = _FailingSecondInsertConnection(real_get_db(), state)
+            opened_conns.append(conn)
+            return conn
+
+        failing_client = TestClient(main.app, raise_server_exceptions=False)
+        with (
+            patch.object(main, "run_analyzer", return_value=json.dumps(payload)),
+            patch.object(operations, "get_db", side_effect=fake_get_db),
+        ):
+            res = failing_client.post(
+                "/chat",
+                json={"message": "Spent 200 on coffee and 500 on lunch"},
+            )
+
+        for conn in opened_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        self.assertEqual(res.status_code, 500)
+        self.assertEqual(len(get_transactions()), 0)
+
+    def test_csv_preview_handles_existing_null_description(self) -> None:
+        add_transaction(
+            {
+                "description": None,
+                "amount": 500,
+                "type": "expense",
+                "category": "Other",
+                "frequency": "one_time",
+                "date": "2026-11-15",
+            }
+        )
+
+        self.assertFalse(
+            csv_importer.is_duplicate(
+                {
+                    "date": "2026-11-15",
+                    "description": "Coffee",
+                    "amount": 500,
+                    "type": "expense",
+                },
+                get_transactions(),
+            )
+        )
+
+        csv_content = b"date,description,amount\n2026-11-16,Coffee,-200\n"
+        res = self.client.post(
+            "/preview-csv",
+            files={"file": ("statement.csv", csv_content, "text/csv")},
+        )
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["new_transactions"], 1)
+        self.assertEqual(body["duplicates"], 0)

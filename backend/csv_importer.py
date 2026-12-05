@@ -56,6 +56,26 @@ def clean_amount(value):
         return 0
 
 
+def is_negative_amount(value):
+    text = str(value or "").strip().replace(",", "").replace("₹", "").replace("$", "")
+    return text.startswith("-") or (text.startswith("(") and text.endswith(")"))
+
+
+def normalize_transaction_type(value):
+    normalized = str(value or "").strip().lower()
+    aliases = {
+        "income": "income",
+        "credit": "income",
+        "expense": "expense",
+        "debit": "expense",
+        "saving": "saving",
+        "savings": "saving",
+        "refund": "refund",
+        "transfer": "transfer",
+    }
+    return aliases.get(normalized)
+
+
 def get_value(row, possible_names):
     for name in possible_names:
         value = row.get(name)
@@ -64,6 +84,100 @@ def get_value(row, possible_names):
             return value
 
     return None
+
+
+def find_column(fieldnames, possible_names):
+    normalized = {
+        str(name).strip().lower(): name
+        for name in (fieldnames or [])
+        if name
+    }
+
+    for name in possible_names:
+        column = normalized.get(name.lower())
+        if column:
+            return column
+
+    return None
+
+
+def inspect_csv(file_path):
+    """Describe a CSV's structure without creating transactions."""
+    date_names = ["date", "transaction date", "transactiondate", "txn date"]
+    description_names = [
+        "description", "details", "merchant", "narration",
+        "particulars", "remarks"
+    ]
+    amount_names = ["amount", "transaction amount"]
+    debit_names = ["debit", "debit amount", "withdrawal", "withdrawal amount"]
+    credit_names = ["credit", "credit amount", "deposit", "deposit amount"]
+    type_names = ["type", "transaction type"]
+
+    with open(file_path, "r", encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        columns = reader.fieldnames or []
+        rows = list(reader)
+
+    detected_fields = {
+        "date": find_column(columns, date_names),
+        "description": find_column(columns, description_names),
+        "amount": find_column(columns, amount_names),
+        "debit": find_column(columns, debit_names),
+        "credit": find_column(columns, credit_names),
+        "type": find_column(columns, type_names),
+    }
+
+    issues = []
+    questions = []
+
+    if not detected_fields["date"]:
+        issues.append(
+            "No date column was detected. Monthly and recurring-spending insights will be unavailable."
+        )
+
+    if not detected_fields["description"]:
+        issues.append(
+            "No description column was detected. Category and recurring-payment detection may be limited."
+        )
+
+    if not (
+        detected_fields["amount"]
+        or detected_fields["debit"]
+        or detected_fields["credit"]
+    ):
+        issues.append(
+            "No amount, debit, or credit column was detected, so this file cannot be analyzed yet."
+        )
+
+    if (
+        detected_fields["amount"]
+        and not detected_fields["debit"]
+        and not detected_fields["credit"]
+        and not detected_fields["type"]
+    ):
+        questions.append({
+            "id": "amount_direction",
+            "prompt": "This file has one amount column but no debit, credit, or type column. What do positive amounts mean?",
+            "options": [
+                {"value": "positive_income", "label": "Money received"},
+                {"value": "positive_expense", "label": "Money spent"},
+            ],
+        })
+
+    has_amount_data = bool(
+        detected_fields["amount"]
+        or detected_fields["debit"]
+        or detected_fields["credit"]
+    )
+
+    return {
+        "columns": columns,
+        "row_count": len(rows),
+        "detected_fields": detected_fields,
+        "issues": issues,
+        "questions": questions,
+        "can_analyze": has_amount_data,
+    }
 
 
 def detect_type(description, amount, is_credit=False):
@@ -189,12 +303,12 @@ def detect_category(description, transaction_type):
 
 
 def is_duplicate(transaction, existing):
+    tx_description = (transaction.get("description") or "").lower()
     for item in existing:
-
+        item_description = (item.get("description") or "").lower()
         if (
             item["date"] == transaction["date"]
-            and item["description"].lower()
-            == transaction["description"].lower()
+            and item_description == tx_description
             and float(item["amount"])
             == float(transaction["amount"])
             and item["type"]
@@ -205,7 +319,13 @@ def is_duplicate(transaction, existing):
     return False
 
 
-def parse_csv(file_path):
+def parse_csv(
+    file_path,
+    amount_direction=None,
+    use_declared_type=False,
+    allow_missing_description=False,
+    use_current_date_for_missing=True,
+):
 
     transactions = []
     duplicates = []
@@ -242,7 +362,7 @@ def parse_csv(file_path):
 
             transaction_date = normalize_date(date_value)
 
-            if not transaction_date:
+            if not transaction_date and use_current_date_for_missing:
                 transaction_date = datetime.today().strftime("%Y-%m-%d")
 
 
@@ -268,10 +388,10 @@ def parse_csv(file_path):
                 ]
             )
 
-            if not description:
+            if not description and not allow_missing_description:
                 continue
 
-            description = str(description).strip()
+            description = str(description).strip() if description else "Unlabelled transaction"
 
 
             # --------------------------------
@@ -332,10 +452,23 @@ def parse_csv(file_path):
                 if amount == 0:
                     continue
 
-                transaction_type = detect_type(
-                    description,
-                    amount
-                )
+                declared_type = None
+                if use_declared_type:
+                    declared_type = normalize_transaction_type(
+                        get_value(row, ["type", "Type", "transaction type", "Transaction Type"])
+                    )
+
+                if declared_type:
+                    transaction_type = declared_type
+                elif amount_direction in {"positive_income", "positive_expense"}:
+                    positive_is_income = amount_direction == "positive_income"
+                    is_income = positive_is_income != is_negative_amount(amount_value)
+                    transaction_type = "income" if is_income else "expense"
+                else:
+                    transaction_type = detect_type(
+                        description,
+                        amount
+                    )
 
 
             # --------------------------------
@@ -444,10 +577,14 @@ def import_csv(file_path):
     }
 
 
-def preview_csv(file_path):
+def preview_csv(file_path, amount_direction=None, quick_analysis=False):
 
     transactions, duplicates = parse_csv(
-        file_path
+        file_path,
+        amount_direction=amount_direction,
+        use_declared_type=quick_analysis,
+        allow_missing_description=quick_analysis,
+        use_current_date_for_missing=not quick_analysis,
     )
 
     return {

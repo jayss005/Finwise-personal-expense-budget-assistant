@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from "react-markdown";
 
+const getCurrentMonth = () => {
+  const today = new Date();
+  return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
+};
+
 const IconOverview = () => (
   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
@@ -23,6 +28,12 @@ const IconBudgets = () => (
 const IconGoals = () => (
   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+  </svg>
+);
+
+const IconQuickAnalysis = () => (
+  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M4 19V5m0 14h16M8 15l3-3 3 2 5-6" />
   </svg>
 );
 
@@ -56,6 +67,7 @@ const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
     { id: 'transactions', label: 'Transactions', icon: IconTransactions },
     { id: 'budgets', label: 'Budgets', icon: IconBudgets },
     { id: 'goals', label: 'Goals', icon: IconGoals },
+    { id: 'quick-analysis', label: 'Quick Analysis', icon: IconQuickAnalysis },
   ];
 
   const content = (
@@ -144,7 +156,16 @@ const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
   );
 };
 
-const Header = ({ onMobileMenuClick }) => {
+const Header = ({ onMobileMenuClick, selectedMonth, onMonthChange, availableMonths }) => {
+  const monthOptions = availableMonths.map((value) => {
+    const month = new Date(`${value}-01T00:00:00`);
+
+    return {
+      value,
+      label: month.toLocaleString('en-IN', { month: 'long', year: 'numeric' }),
+    };
+  });
+
   return (
     <header className="border-b border-[#e5e5e0] bg-[#f9f9f8] px-6 py-3.5 flex items-center justify-between sticky top-0 z-10">
       <div className="flex items-center gap-2.5">
@@ -161,10 +182,15 @@ const Header = ({ onMobileMenuClick }) => {
       </div>
 
       <div className="flex items-center gap-3">
-        <select className="bg-[#f4f4f2] border border-[#e5e5e0] text-[#1a1a1e] text-xs font-medium rounded px-2.5 py-1 focus:outline-none cursor-pointer">
-          <option>September 2026</option>
-          <option>August 2026</option>
-          <option>July 2026</option>
+        <select
+          value={selectedMonth}
+          onChange={(event) => onMonthChange(event.target.value)}
+          aria-label="Select overview month"
+          className="bg-[#f4f4f2] border border-[#e5e5e0] text-[#1a1a1e] text-xs font-medium rounded px-2.5 py-1 focus:outline-none cursor-pointer"
+        >
+          {monthOptions.map((month) => (
+            <option key={month.value} value={month.value}>{month.label}</option>
+          ))}
         </select>
 
         <div className="w-6 h-6 rounded-full bg-[#1a1a1e] text-[#f9f9f8] flex items-center justify-center text-[10px] font-semibold">
@@ -731,6 +757,489 @@ const TransactionsPage = ({
   );
 };
 
+const QuickAnalysisPage = ({ onImportComplete }) => {
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [amountDirection, setAmountDirection] = useState('auto');
+  const [report, setReport] = useState(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [insights, setInsights] = useState(null);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [question, setQuestion] = useState('');
+  const [answer, setAnswer] = useState(null);
+  const [questionLoading, setQuestionLoading] = useState(false);
+  const [importLoading, setImportLoading] = useState(false);
+
+  const previewStatement = async (direction = amountDirection) => {
+    if (!file) return;
+
+    setLoading(true);
+    setError('');
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('amount_direction', direction);
+
+      const res = await fetch('http://127.0.0.1:8000/quick-analysis/preview', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!res.ok) {
+        throw new Error('Statement preview failed');
+      }
+
+      const data = await res.json();
+
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+
+      setPreview(data);
+      setReport(null);
+      setInsights(null);
+      setAnswer(null);
+    } catch (requestError) {
+      console.error('Quick Analysis preview failed:', requestError);
+      setError('Could not read this file. Please try a CSV bank statement.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const askStatementQuestion = async () => {
+    if (!question.trim() || !report) return;
+
+    setQuestionLoading(true);
+    setError('');
+
+    try {
+      const res = await fetch('http://127.0.0.1:8000/quick-analysis/question', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, report }),
+      });
+
+      if (!res.ok) {
+        throw new Error('Statement question failed');
+      }
+
+      const data = await res.json();
+
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+
+      setAnswer({ question, ...data });
+      setQuestion('');
+    } catch (requestError) {
+      console.error('Quick Analysis question failed:', requestError);
+      setError('Could not answer that question for this statement.');
+    } finally {
+      setQuestionLoading(false);
+    }
+  };
+
+  const importStatementTransactions = async () => {
+    if (!preview?.transactions?.length) return;
+
+    const confirmed = window.confirm(
+      `Import ${preview.transactions.length} new transaction(s) into your saved finances?`
+    );
+
+    if (!confirmed) return;
+
+    setImportLoading(true);
+    setError('');
+
+    try {
+      const res = await fetch('http://127.0.0.1:8000/quick-analysis/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactions: preview.transactions }),
+      });
+
+      if (!res.ok) {
+        throw new Error('Statement import failed');
+      }
+
+      const data = await res.json();
+
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+
+      await onImportComplete();
+      alert(`${data.imported} transaction(s) imported. ${data.duplicates} duplicate(s) skipped.`);
+    } catch (requestError) {
+      console.error('Quick Analysis import failed:', requestError);
+      setError('Could not import these statement transactions.');
+    } finally {
+      setImportLoading(false);
+    }
+  };
+
+  const generateReport = async () => {
+    if (!preview) return;
+
+    setReportLoading(true);
+    setError('');
+
+    try {
+      const res = await fetch('http://127.0.0.1:8000/quick-analysis/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactions: preview.analysis_transactions }),
+      });
+
+      if (!res.ok) {
+        throw new Error('Report generation failed');
+      }
+
+      const data = await res.json();
+
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+
+      setReport(data);
+      setInsights(null);
+    } catch (requestError) {
+      console.error('Quick Analysis report failed:', requestError);
+      setError('Could not generate an analysis report for this file.');
+    } finally {
+      setReportLoading(false);
+    }
+  };
+
+  const generateInsights = async () => {
+    if (!report) return;
+
+    setInsightsLoading(true);
+    setError('');
+
+    try {
+      const res = await fetch('http://127.0.0.1:8000/quick-analysis/insights', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ report }),
+      });
+
+      if (!res.ok) {
+        throw new Error('Insight generation failed');
+      }
+
+      const data = await res.json();
+
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+
+      setInsights(data);
+    } catch (requestError) {
+      console.error('Quick Analysis insights failed:', requestError);
+      setError('Could not generate insights for this statement.');
+    } finally {
+      setInsightsLoading(false);
+    }
+  };
+
+  return (
+    <section className="flex-1 overflow-y-auto px-6 py-6">
+      <div className="max-w-4xl mx-auto">
+        <div className="mb-6">
+          <h2 className="text-lg font-semibold text-[#1a1a1e]">Quick Analysis</h2>
+          <p className="text-xs text-[#73737c] mt-1">
+            Review a bank-statement CSV without adding transactions to your account.
+          </p>
+        </div>
+
+        <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg p-5">
+          <label className="block text-xs font-medium text-[#1a1a1e] mb-2" htmlFor="quick-analysis-file">
+            Bank statement CSV
+          </label>
+          <div className="flex flex-col sm:flex-row gap-3 sm:items-center">
+            <input
+              id="quick-analysis-file"
+              type="file"
+              accept=".csv,text/csv"
+              onChange={(event) => {
+                setFile(event.target.files?.[0] || null);
+                setPreview(null);
+                setError('');
+                setAmountDirection('auto');
+                setReport(null);
+                setInsights(null);
+                setAnswer(null);
+              }}
+              className="block w-full text-xs text-[#73737c] file:mr-3 file:px-3 file:py-2 file:rounded file:border-0 file:bg-[#e8e8e3] file:text-[#1a1a1e] file:text-xs file:font-medium hover:file:bg-[#deded8]"
+            />
+            <button
+              type="button"
+              onClick={previewStatement}
+              disabled={!file || loading}
+              className="shrink-0 px-3 py-2 text-xs font-medium rounded bg-[#1a1a1e] text-white disabled:bg-[#b8b8b4] disabled:cursor-not-allowed hover:opacity-90 transition"
+            >
+              {loading ? 'Reading…' : 'Review file'}
+            </button>
+          </div>
+          <p className="text-[11px] text-[#73737c] mt-3">
+            This step is read-only. Nothing is saved until you explicitly import it later.
+          </p>
+          {error && <p className="text-xs text-red-600 mt-3">{error}</p>}
+        </div>
+
+        {preview && (
+          <div className="mt-5 space-y-4">
+            <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg p-4">
+              <h3 className="text-xs font-semibold text-[#1a1a1e]">File check</h3>
+              <p className="text-[11px] text-[#73737c] mt-1">
+                {preview.validation.row_count} rows found. Detected fields: {Object.entries(preview.validation.detected_fields)
+                  .filter(([, column]) => column)
+                  .map(([field, column]) => `${field} (${column})`)
+                  .join(', ') || 'none'}.
+              </p>
+
+              {preview.validation.issues.length > 0 && (
+                <ul className="mt-3 space-y-1 text-xs text-amber-700 list-disc list-inside">
+                  {preview.validation.issues.map((issue) => <li key={issue}>{issue}</li>)}
+                </ul>
+              )}
+
+              {preview.validation.questions.map((question) => (
+                <div key={question.id} className="mt-4 pt-3 border-t border-[#e5e5e0]">
+                  <p className="text-xs font-medium text-[#1a1a1e]">{question.prompt}</p>
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {question.options.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => {
+                          setAmountDirection(option.value);
+                          previewStatement(option.value);
+                        }}
+                        className={`px-3 py-1.5 rounded text-xs border transition ${
+                          amountDirection === option.value
+                            ? 'bg-[#1a1a1e] text-white border-[#1a1a1e]'
+                            : 'bg-white text-[#1a1a1e] border-[#d6d6d0] hover:bg-[#e8e8e3]'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+
+              {preview.validation.can_analyze && (
+                <button
+                  type="button"
+                  onClick={generateReport}
+                  disabled={reportLoading}
+                  className="mt-4 px-3 py-2 text-xs font-medium rounded bg-teal-800 text-white hover:bg-teal-900 disabled:bg-[#b8b8b4] disabled:cursor-not-allowed transition"
+                >
+                  {reportLoading ? 'Calculating…' : 'Generate analysis report'}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-4 bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg">
+                <p className="text-[10px] uppercase tracking-wider text-[#73737c]">Detected records</p>
+                <p className="text-lg font-semibold text-[#1a1a1e] mt-1">{preview.total}</p>
+              </div>
+              <div className="p-4 bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg">
+                <p className="text-[10px] uppercase tracking-wider text-[#73737c]">Ready to analyze</p>
+                <p className="text-lg font-semibold text-teal-800 mt-1">{preview.new_transactions}</p>
+              </div>
+              <div className="p-4 bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg">
+                <p className="text-[10px] uppercase tracking-wider text-[#73737c]">Already imported</p>
+                <p className="text-lg font-semibold text-[#1a1a1e] mt-1">{preview.duplicates}</p>
+              </div>
+            </div>
+
+            <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e5e5e0]">
+                <h3 className="text-xs font-semibold text-[#1a1a1e]">Detected transactions</h3>
+                <p className="text-[11px] text-[#73737c] mt-0.5">Review these before generating insights.</p>
+              </div>
+              {preview.transactions.length === 0 ? (
+                <p className="p-4 text-xs text-[#73737c]">No new records were detected in this file.</p>
+              ) : (
+                <div className="divide-y divide-[#e5e5e0]">
+                  {preview.transactions.slice(0, 10).map((transaction, index) => (
+                    <div key={`${transaction.date}-${transaction.description}-${index}`} className="flex items-center justify-between gap-4 px-4 py-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-[#1a1a1e] truncate">{transaction.description}</p>
+                        <p className="text-[11px] text-[#73737c] mt-0.5">{transaction.date} · {transaction.category}</p>
+                      </div>
+                      <span className="shrink-0 text-xs font-mono text-[#1a1a1e]">₹{Number(transaction.amount).toLocaleString()}</span>
+                    </div>
+                  ))}
+                  {preview.transactions.length > 10 && (
+                    <p className="px-4 py-3 text-[11px] text-[#73737c]">Showing the first 10 of {preview.transactions.length} detected records.</p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {report && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  {[
+                    ['Income', report.income, 'text-teal-800'],
+                    ['Expenses', report.expenses, 'text-[#1a1a1e]'],
+                    ['Savings', report.savings, 'text-[#1a1a1e]'],
+                    ['Available balance', report.available_balance, 'text-teal-800'],
+                  ].map(([label, amount, colour]) => (
+                    <div key={label} className="p-4 bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg">
+                      <p className="text-[10px] uppercase tracking-wider text-[#73737c]">{label}</p>
+                      <p className={`text-base font-semibold font-mono mt-1 ${colour}`}>₹{Number(amount).toLocaleString()}</p>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg overflow-hidden">
+                    <div className="px-4 py-3 border-b border-[#e5e5e0]">
+                      <h3 className="text-xs font-semibold text-[#1a1a1e]">Spending by category</h3>
+                    </div>
+                    {report.category_breakdown.length === 0 ? (
+                      <p className="p-4 text-xs text-[#73737c]">No expenses were detected.</p>
+                    ) : report.category_breakdown.slice(0, 5).map((item) => (
+                      <div key={item.category} className="flex justify-between px-4 py-2.5 text-xs border-b border-[#e5e5e0] last:border-b-0">
+                        <span className="text-[#73737c]">{item.category}</span>
+                        <span className="font-mono text-[#1a1a1e]">₹{Number(item.amount).toLocaleString()}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg overflow-hidden">
+                    <div className="px-4 py-3 border-b border-[#e5e5e0]">
+                      <h3 className="text-xs font-semibold text-[#1a1a1e]">Largest expenses</h3>
+                    </div>
+                    {report.largest_expenses.length === 0 ? (
+                      <p className="p-4 text-xs text-[#73737c]">No expenses were detected.</p>
+                    ) : report.largest_expenses.map((item, index) => (
+                      <div key={`${item.description}-${index}`} className="flex justify-between gap-3 px-4 py-2.5 text-xs border-b border-[#e5e5e0] last:border-b-0">
+                        <span className="text-[#73737c] truncate">{item.description}</span>
+                        <span className="font-mono text-[#1a1a1e] shrink-0">₹{Number(item.amount).toLocaleString()}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {report.recurring_expenses.length > 0 && (
+                  <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg p-4">
+                    <h3 className="text-xs font-semibold text-[#1a1a1e]">Potential recurring expenses</h3>
+                    <p className="text-[11px] text-[#73737c] mt-1">
+                      {report.recurring_expenses.slice(0, 3).map((item) => `${item.description} (${item.occurrences} payments, ₹${Number(item.total).toLocaleString()})`).join(' · ')}
+                    </p>
+                  </div>
+                )}
+
+                {report.undated_transactions > 0 && (
+                  <p className="text-[11px] text-amber-700">
+                    {report.undated_transactions} transaction(s) had no valid date and were excluded from monthly comparisons.
+                  </p>
+                )}
+
+                <div className="bg-[#e8e8e3] border border-[#deded8] rounded-lg p-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div>
+                      <h3 className="text-xs font-semibold text-[#1a1a1e]">AI statement insights</h3>
+                      <p className="text-[11px] text-[#73737c] mt-1">Generated from the calculated report, not the raw file.</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={generateInsights}
+                      disabled={insightsLoading}
+                      className="shrink-0 px-3 py-2 text-xs font-medium rounded bg-[#1a1a1e] text-white hover:opacity-90 disabled:bg-[#b8b8b4] disabled:cursor-not-allowed transition"
+                    >
+                      {insightsLoading ? 'Generating…' : 'Generate insights'}
+                    </button>
+                  </div>
+
+                  {insights && (
+                    <div className="mt-4 pt-4 border-t border-[#d6d6d0] text-xs text-[#1a1a1e] leading-relaxed">
+                      <ReactMarkdown>{insights.insights}</ReactMarkdown>
+                      {insights.source === 'local_fallback' && (
+                        <p className="text-[10px] text-[#73737c] mt-3">AI service was unavailable, so these are verified local observations.</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg p-4">
+                  <h3 className="text-xs font-semibold text-[#1a1a1e]">Ask about this statement</h3>
+                  <p className="text-[11px] text-[#73737c] mt-1">
+                    Ask questions such as “Can I afford ₹20,000?” Answers use this uploaded statement only and do not change saved finances.
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2 mt-3">
+                    <input
+                      value={question}
+                      onChange={(event) => setQuestion(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') askStatementQuestion();
+                      }}
+                      placeholder="Ask a question about this statement"
+                      className="flex-1 bg-white border border-[#d6d6d0] rounded px-3 py-2 text-xs text-[#1a1a1e] placeholder-[#73737c] focus:outline-none focus:border-[#1a1a1e]"
+                    />
+                    <button
+                      type="button"
+                      onClick={askStatementQuestion}
+                      disabled={!question.trim() || questionLoading}
+                      className="px-3 py-2 text-xs font-medium rounded bg-[#1a1a1e] text-white hover:opacity-90 disabled:bg-[#b8b8b4] disabled:cursor-not-allowed transition"
+                    >
+                      {questionLoading ? 'Answering…' : 'Ask'}
+                    </button>
+                  </div>
+                  {answer && (
+                    <div className="mt-4 pt-4 border-t border-[#e5e5e0] text-xs text-[#1a1a1e] leading-relaxed">
+                      <p className="font-medium mb-2">{answer.question}</p>
+                      <ReactMarkdown>{answer.response}</ReactMarkdown>
+                      <p className="text-[10px] text-[#73737c] mt-3">
+                        {answer.source === 'advisor'
+                          ? 'AI Advisor response based on verified statement calculations.'
+                          : 'AI service was unavailable, so this answer uses verified local calculations.'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {preview.transactions.length > 0 && (
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border border-[#e5e5e0] rounded-lg p-4 bg-white">
+                    <div>
+                      <h3 className="text-xs font-semibold text-[#1a1a1e]">Ready to save these transactions?</h3>
+                      <p className="text-[11px] text-[#73737c] mt-1">Only {preview.transactions.length} new transaction(s) will be imported after confirmation.</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={importStatementTransactions}
+                      disabled={importLoading}
+                      className="shrink-0 px-3 py-2 text-xs font-medium rounded border border-teal-800 text-teal-800 hover:bg-teal-50 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                    >
+                      {importLoading ? 'Importing…' : 'Import transactions'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};
+
 const BudgetsPage = ({ budgets, transactions }) => {
   return (
     <section className="flex-1 overflow-y-auto px-6 py-6">
@@ -961,6 +1470,8 @@ export default function App() {
   const [csvPreview, setCsvPreview] = useState(null);
   const [csvLoading, setCsvLoading] = useState(false);
   const [showCsvModal, setShowCsvModal] = useState(false);
+  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonth);
+  const [availableMonths, setAvailableMonths] = useState([getCurrentMonth()]);
   const [metrics, setMetrics] = useState({
     balance: 0,
     income: 0,
@@ -970,12 +1481,17 @@ export default function App() {
 
   const [messages, setMessages] = useState([]);
   const messagesEndRef = useRef(null);
+  const conversationIdRef = useRef(
+    globalThis.crypto?.randomUUID?.() ?? `finwise-${Date.now()}-${Math.random()}`
+  );
   const [transactions, setTransactions] = useState([]);
   const [budgets, setBudgets] = useState([]);
   const [goals, setGoals] = useState([]);
   const loadSummary = async () => {
   try {
-    const res = await fetch("http://127.0.0.1:8000/summary");
+    const res = await fetch(
+      `http://127.0.0.1:8000/summary?month=${selectedMonth}`
+    );
     const data = await res.json();
 
     setMetrics({
@@ -997,6 +1513,17 @@ const loadTransactions = async () => {
     setTransactions(data);
   } catch (error) {
     console.error("Failed to load transactions:", error);
+  }
+};
+
+const loadAvailableMonths = async () => {
+  try {
+    const res = await fetch("http://127.0.0.1:8000/available-months");
+    const data = await res.json();
+
+    setAvailableMonths(data);
+  } catch (error) {
+    console.error("Failed to load available months:", error);
   }
 };
 
@@ -1102,6 +1629,7 @@ const refreshDashboard = async () => {
   await Promise.all([
     loadSummary(),
     loadTransactions(),
+    loadAvailableMonths(),
     loadBudgets(),
     loadGoals(),
   ]);
@@ -1144,7 +1672,11 @@ const handleResetEverything = async () => {
 
 useEffect(() => {
   loadSummary();
+}, [selectedMonth]);
+
+useEffect(() => {
   loadTransactions();
+  loadAvailableMonths();
   loadBudgets();
   loadGoals();
 }, []);
@@ -1210,6 +1742,8 @@ console.log("Transactions:", transactions);
       },
       body: JSON.stringify({
         message: userText,
+        month: selectedMonth,
+        conversation_id: conversationIdRef.current,
       }),
     });
 
@@ -1280,7 +1814,12 @@ const clearChat = () => {
       />
 
       <main className="flex-1 flex flex-col h-full overflow-hidden bg-[#f9f9f8]">
-        <Header onMobileMenuClick={() => setMobileOpen(true)} />
+        <Header
+          onMobileMenuClick={() => setMobileOpen(true)}
+          selectedMonth={selectedMonth}
+          onMonthChange={setSelectedMonth}
+          availableMonths={availableMonths}
+        />
       {activeTab === "overview" && (
     <>
         <FinancialSummary metrics={metrics} />
@@ -1359,6 +1898,9 @@ onImportCSV={() => {
     refreshDashboard={refreshDashboard}
   />
 )}
+      {activeTab === "quick-analysis" && (
+        <QuickAnalysisPage onImportComplete={refreshDashboard} />
+      )}
       </main>
       {showCsvModal && (
   <div className="fixed inset-0 z-[9999] bg-black/50 flex items-center justify-center p-4">

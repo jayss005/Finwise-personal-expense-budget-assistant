@@ -7,8 +7,50 @@ from database.operations import (
 from datetime import date
 
 
-def calculate_plan(question_type=None, amount=None):
-    summary = get_financial_summary()
+def _attach_requested_context(
+    result: dict,
+    summary: dict,
+    budget_status: list[dict],
+    goal_status: list[dict],
+    requested_context: list[str] | None,
+) -> dict:
+    """Attach deterministically computed extra context requested by the user."""
+    context_items = list(dict.fromkeys(requested_context or []))
+    if not context_items:
+        return result
+
+    supported = [item for item in context_items if item in {"budget", "savings", "income", "goals"}]
+    if supported:
+        result["requested_context"] = supported
+
+    if "budget" in supported:
+        result["budgets"] = budget_status
+        result["budget_summary"] = {
+            "total_budget": round(sum(b["budget"] for b in budget_status), 2),
+            "total_spent": round(sum(b["spent"] for b in budget_status), 2),
+            "total_remaining": round(sum(b["remaining"] for b in budget_status), 2),
+        }
+
+    if "savings" in supported:
+        result["savings"] = summary["savings"]
+
+    if "income" in supported:
+        result["income"] = summary["income"]
+
+    if "goals" in supported:
+        result["goals"] = goal_status
+
+    return result
+
+
+def calculate_plan(
+    question_type=None,
+    amount=None,
+    month=None,
+    item=None,
+    requested_context=None,
+):
+    summary = get_financial_summary(month)
     transactions = get_transactions()
     budgets = get_budgets()
     goals = get_goals()
@@ -16,7 +58,7 @@ def calculate_plan(question_type=None, amount=None):
         return {
              "no_data": True
         }
-    current_month = date.today().strftime("%Y-%m")
+    current_month = month or date.today().strftime("%Y-%m")
 
     # Current month transactions
     current_transactions = [
@@ -138,36 +180,31 @@ def calculate_plan(question_type=None, amount=None):
             "budgets": budget_status
         }
 
-    if question_type == "affordability":
+    if question_type in {"affordability", "what_if"}:
         if amount is None:
             return {
                 "error": "Purchase amount missing."
             }
 
         remaining = summary["remaining"]
-
-        return {
+        result = {
             "purchase_amount": amount,
             "current_remaining": remaining,
-            "remaining_after_purchase":
-                round(remaining - amount, 2),
-            "affordable": remaining >= amount
+            "remaining_after_purchase": round(remaining - amount, 2),
         }
-
-    if question_type == "what_if":
-        if amount is None:
-            return {
-                "error": "Purchase amount missing."
-            }
-
-        remaining = summary["remaining"]
-
-        return {
-            "purchase_amount": amount,
-            "current_remaining": remaining,
-            "remaining_after_purchase":
-                round(remaining - amount, 2)
-        }
+        if question_type == "affordability":
+            result["affordable"] = remaining >= amount
+        if item:
+            result["item"] = item
+        if month:
+            result["month"] = current_month
+        return _attach_requested_context(
+            result,
+            summary,
+            budget_status,
+            goal_status,
+            requested_context,
+        )
 
     # -------------------------
     # GENERAL ANALYSIS

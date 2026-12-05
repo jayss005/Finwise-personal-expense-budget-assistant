@@ -1,29 +1,37 @@
 from .db import get_db
 from datetime import date
 
-def add_transaction(data):
+def add_transactions(transactions):
     db = get_db()
+    try:
+        for data in transactions:
+            db.execute("""
+                INSERT INTO transactions
+                (description, amount, type, category, frequency, date,
+                 total_amount, installment_amount, installments_total, installments_paid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                data["description"],
+                data["amount"],
+                data["type"],
+                data.get("category", "unknown"),
+                data.get("frequency", "one_time"),
+                data.get("date"),
+                data.get("total_amount"),
+                data.get("installment_amount"),
+                data.get("installments_total"),
+                data.get("installments_paid", 0)
+            ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
-    db.execute("""
-        INSERT INTO transactions
-        (description, amount, type, category, frequency, date,
-         total_amount, installment_amount, installments_total, installments_paid)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        data["description"],
-        data["amount"],
-        data["type"],
-        data.get("category", "unknown"),
-        data.get("frequency", "one_time"),
-        data.get("date"),
-        data.get("total_amount"),
-        data.get("installment_amount"),
-        data.get("installments_total"),
-        data.get("installments_paid", 0)
-    ))
 
-    db.commit()
-    db.close()
+def add_transaction(data):
+    add_transactions([data])
 
 
 def get_transactions():
@@ -58,6 +66,28 @@ def get_transactions():
     ]
 
 
+def get_available_months():
+    db = get_db()
+
+    rows = db.execute("""
+        SELECT DISTINCT substr(date, 1, 7)
+        FROM transactions
+        WHERE date IS NOT NULL
+          AND length(date) >= 7
+        ORDER BY substr(date, 1, 7) DESC
+    """).fetchall()
+
+    db.close()
+
+    current_month = date.today().strftime("%Y-%m")
+    months = [row[0] for row in rows]
+
+    if current_month not in months:
+        months.insert(0, current_month)
+
+    return months
+
+
 def delete_transaction(transaction_id):
     db = get_db()
 
@@ -71,25 +101,35 @@ def delete_transaction(transaction_id):
 
 
 def update_transaction(transaction_id, data):
+    allowed_fields = {
+        "description",
+        "amount",
+        "category",
+        "frequency"
+    }
+    updates = {
+        field: value
+        for field, value in data.items()
+        if field in allowed_fields
+    }
+
+    if not updates:
+        return False
+
     db = get_db()
 
-    db.execute("""
-        UPDATE transactions
-        SET description = ?,
-            amount = ?,
-            category = ?,
-            frequency = ?
-        WHERE id = ?
-    """, (
-        data.get("description"),
-        data.get("amount"),
-        data.get("category"),
-        data.get("frequency"),
-        transaction_id
-    ))
+    assignments = ", ".join(f"{field} = ?" for field in updates)
+    values = [*updates.values(), transaction_id]
+
+    cursor = db.execute(
+        f"UPDATE transactions SET {assignments} WHERE id = ?",
+        values
+    )
 
     db.commit()
     db.close()
+
+    return cursor.rowcount > 0
 
 
 def clear_transactions():
@@ -200,10 +240,12 @@ def get_goals():
     ]
 
 
-def get_financial_summary():
+def get_financial_summary(month=None):
     db = get_db()
 
-    current_month = date.today().strftime("%Y-%m")
+    # A selected month makes historical imports visible in the overview.
+    # Keep the current month as the default for existing API callers.
+    current_month = month or date.today().strftime("%Y-%m")
 
     income = db.execute("""
         SELECT COALESCE(SUM(amount), 0)

@@ -72,7 +72,8 @@ Budget format:
 RULES:
 
 TRANSACTIONS:
-- Salary = income.
+- Salary = income. When the user says "salary" but does not name an employer,
+  set description to "Salary"; do not ask for an employer or another source.
 - Own-account transfer = transfer.
 - Refund = refund.
 - Saving money = saving.
@@ -175,11 +176,13 @@ ANALYSIS:
 AFFORDABILITY:
 - "Can I afford a 20000 monitor?" = affordability.
 - Put 20000 in amount.
+- If the user asks whether they can afford something without stating a price, use intent = "affordability" and set amount to null.
 - Do not create a transaction.
 
 WHAT-IF:
 - "What happens if I spend 20000 on a monitor?" = what_if.
 - Put 20000 in amount.
+- If the user asks a what-if spending question without stating an amount, use intent = "what_if" and set amount to null.
 - Do not create a transaction.
 
 UPDATE:
