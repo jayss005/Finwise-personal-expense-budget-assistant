@@ -279,6 +279,100 @@ def finalize_and_save_transaction(transaction: dict[str, Any]) -> dict[str, Any]
     return transaction
 
 
+def _transaction_duplicate_key(
+    transaction: dict[str, Any],
+) -> tuple[str, str, float, str]:
+    desc = " ".join(str(transaction.get("description") or "").strip().lower().split())
+    return (
+        str(transaction.get("date") or ""),
+        desc,
+        float(transaction.get("amount") or 0),
+        str(transaction.get("type") or ""),
+    )
+
+
+def duplicate_confirmation_question(transaction: dict[str, Any]) -> str:
+    desc = str(transaction.get("description") or "").strip()
+    amount = format_amount(transaction.get("amount", 0))
+    tx_date = transaction.get("date") or ""
+    tx_type = transaction.get("type") or "transaction"
+    return (
+        f"This looks like a duplicate {tx_type}: {desc} ({amount} on {tx_date}). "
+        "Do you still want to save it? Reply 'yes' to save or 'no' to skip."
+    )
+
+
+def _advance_transaction_workflow(
+    conversation_id: str,
+    original_message: str,
+    month: str | None,
+    remaining_descriptions: list[dict[str, Any]],
+    pending_duplicates: list[dict[str, Any]],
+    has_saved: bool,
+    prefix_text: str = "",
+    transactions_added: int | None = None,
+) -> dict[str, Any]:
+    if pending_duplicates:
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="transaction_duplicate",
+                original_message=original_message,
+                month=month,
+                slots={
+                    "transaction": pending_duplicates[0],
+                    "remaining_transactions": remaining_descriptions,
+                    "pending_duplicates": pending_duplicates[1:],
+                    "has_saved_transactions": has_saved,
+                },
+                missing_fields=["confirmation"],
+            ),
+        )
+        payload: dict[str, Any] = {
+            "response": f"{prefix_text}{duplicate_confirmation_question(pending_duplicates[0])}",
+            "pending_workflow": "transaction_duplicate",
+            "conversation_id": conversation_id,
+        }
+        if transactions_added:
+            payload["transactions_added"] = transactions_added
+        return payload
+
+    if remaining_descriptions:
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="transaction_description",
+                original_message=original_message,
+                month=month,
+                slots={
+                    "transaction": remaining_descriptions[0],
+                    "remaining_transactions": remaining_descriptions[1:],
+                    "pending_duplicates": pending_duplicates,
+                    "has_saved_transactions": has_saved,
+                },
+                missing_fields=["description"],
+            ),
+        )
+        payload = {
+            "response": f"{prefix_text}{missing_description_question(remaining_descriptions[0])}",
+            "awaiting_transaction_description": True,
+            "pending_workflow": "transaction_description",
+            "conversation_id": conversation_id,
+        }
+        if transactions_added:
+            payload["transactions_added"] = transactions_added
+        return payload
+
+    pending_workflows.clear(conversation_id)
+    payload = {
+        "response": prefix_text.strip(),
+        "conversation_id": conversation_id,
+    }
+    if transactions_added:
+        payload["transactions_added"] = transactions_added
+    return payload
+
+
 def _format_requested_context_lines(plan: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     if "budgets" in plan:
@@ -404,10 +498,56 @@ def handle_pending_workflow(
 ) -> dict[str, Any]:
     cleaned_reply = reply.strip()
 
+    if workflow.kind == "transaction_duplicate":
+        transaction = dict(workflow.slots["transaction"])
+        remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
+        pending_dups = list(workflow.slots.get("pending_duplicates") or [])
+        has_saved = bool(workflow.slots.get("has_saved_transactions"))
+        normalized = cleaned_reply.rstrip(".!").strip().lower()
+
+        if normalized == "yes":
+            finalize_and_save_transaction(transaction)
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining_desc,
+                pending_dups,
+                has_saved=True,
+                prefix_text=f"{transaction_response(transaction)} ",
+                transactions_added=1,
+            )
+
+        if normalized == "no" or is_cancel_message(cleaned_reply):
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining_desc,
+                pending_dups,
+                has_saved=has_saved,
+                prefix_text="Skipped duplicate transaction. ",
+            )
+
+        return {
+            "response": (
+                "Please reply 'yes' to save or 'no' to skip. "
+                f"{duplicate_confirmation_question(transaction)}"
+            ),
+            "pending_workflow": workflow.kind,
+            "conversation_id": conversation_id,
+        }
+
     if is_cancel_message(cleaned_reply):
         pending_workflows.clear(conversation_id)
         if workflow.kind == "transaction_description":
-            msg = "Okay, I did not record that transaction."
+            if workflow.slots.get("has_saved_transactions"):
+                msg = (
+                    "Okay, I dropped the remaining unsaved items. "
+                    "The transactions that were already saved remain."
+                )
+            else:
+                msg = "Okay, I did not record that transaction."
         elif workflow.kind == "delete_confirmation":
             msg = "Okay, I did not delete that transaction."
         else:
@@ -419,6 +559,9 @@ def handle_pending_workflow(
 
     if workflow.kind == "transaction_description":
         transaction = dict(workflow.slots["transaction"])
+        remaining = list(workflow.slots.get("remaining_transactions") or [])
+        pending_dups = list(workflow.slots.get("pending_duplicates") or [])
+        has_saved = bool(workflow.slots.get("has_saved_transactions"))
         if not cleaned_reply:
             return {
                 "response": missing_description_question(transaction),
@@ -427,14 +570,42 @@ def handle_pending_workflow(
                 "conversation_id": conversation_id,
             }
 
-        pending_workflows.clear(conversation_id)
         transaction["description"] = cleaned_reply
-        finalize_and_save_transaction(transaction)
-        return {
-            "response": transaction_response(transaction),
-            "transactions_added": 1,
-            "conversation_id": conversation_id,
-        }
+        prepare_transaction(transaction)
+        existing_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
+        if _transaction_duplicate_key(transaction) in existing_keys:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="transaction_duplicate",
+                    original_message=workflow.original_message,
+                    month=workflow.month,
+                    slots={
+                        "transaction": transaction,
+                        "remaining_transactions": remaining,
+                        "pending_duplicates": pending_dups,
+                        "has_saved_transactions": has_saved,
+                    },
+                    missing_fields=["confirmation"],
+                ),
+            )
+            return {
+                "response": duplicate_confirmation_question(transaction),
+                "pending_workflow": "transaction_duplicate",
+                "conversation_id": conversation_id,
+            }
+
+        add_transaction(transaction)
+        return _advance_transaction_workflow(
+            conversation_id,
+            workflow.original_message,
+            workflow.month,
+            remaining,
+            pending_dups,
+            has_saved=True,
+            prefix_text=f"{transaction_response(transaction)} ",
+            transactions_added=1,
+        )
 
     if workflow.kind in {"affordability_amount", "what_if_amount"}:
         amount = parse_money_amount(cleaned_reply)
@@ -1207,39 +1378,51 @@ def chat(request: ChatRequest):
                 request.message
             )
 
-        if len(transactions) == 1 and transaction_needs_description(transactions[0]):
-            pending_workflows.save(
-                conversation_id,
-                PendingWorkflow(
-                    kind="transaction_description",
-                    original_message=request.message,
-                    month=request.month,
-                    slots={"transaction": transactions[0]},
-                    missing_fields=["description"],
-                ),
-            )
-            return {
-                "response": missing_description_question(transactions[0]),
-                "awaiting_transaction_description": True,
-                "pending_workflow": "transaction_description",
-                "conversation_id": conversation_id
-            }
-
-        if any(transaction_needs_description(t) for t in transactions):
-            return {
-                "response": (
-                    "One or more transactions are missing a description. "
-                    "Please resend your message with a description for each transaction."
-                ),
-                "transactions_added": 0,
-                "conversation_id": conversation_id,
-            }
-
-        added_transactions = [
+        complete_transactions = [
             prepare_transaction(transaction)
             for transaction in transactions
+            if not transaction_needs_description(transaction)
         ]
-        add_transactions(added_transactions)
+        incomplete_transactions = [
+            transaction
+            for transaction in transactions
+            if transaction_needs_description(transaction)
+        ]
+
+        seen_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
+        non_duplicates = []
+        duplicate_transactions = []
+        for transaction in complete_transactions:
+            key = _transaction_duplicate_key(transaction)
+            if key in seen_keys:
+                duplicate_transactions.append(transaction)
+            else:
+                seen_keys.add(key)
+                non_duplicates.append(transaction)
+
+        if non_duplicates:
+            add_transactions(non_duplicates)
+
+        if incomplete_transactions or duplicate_transactions:
+            prefix = ""
+            if non_duplicates:
+                saved_parts = ", ".join(
+                    f"{t['description']} ({format_amount(t['amount'])})"
+                    for t in non_duplicates
+                )
+                prefix = f"Saved {saved_parts}. "
+            return _advance_transaction_workflow(
+                conversation_id,
+                request.message,
+                request.month,
+                incomplete_transactions,
+                duplicate_transactions,
+                has_saved=bool(non_duplicates),
+                prefix_text=prefix,
+                transactions_added=len(non_duplicates) or None,
+            )
+
+        added_transactions = non_duplicates
 
         if len(added_transactions) == 1:
             transaction = added_transactions[0]

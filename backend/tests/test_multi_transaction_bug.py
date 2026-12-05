@@ -53,7 +53,7 @@ class MultiTransactionBugTests(unittest.TestCase):
         db_module.DB = self._original_db
         self._temp_dir.cleanup()
 
-    def test_multi_transaction_with_null_description_saves_nothing_and_asks_to_resend(
+    def test_multi_transaction_one_missing_saves_complete_and_asks_for_unsaved(
         self,
     ) -> None:
         payload = {
@@ -84,9 +84,211 @@ class MultiTransactionBugTests(unittest.TestCase):
 
         self.assertEqual(res.status_code, 200)
         body = res.json()
+        saved = get_transactions()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["description"], "Coffee")
+        self.assertEqual(saved[0]["amount"], 200.0)
+        self.assertEqual(body.get("transactions_added"), 1)
+        self.assertTrue(body.get("awaiting_transaction_description"))
+        self.assertEqual(body.get("pending_workflow"), "transaction_description")
+        self.assertIn("Coffee", body["response"])
+        self.assertIn("₹200", body["response"])
+        self.assertIn("₹500", body["response"])
+
+    def test_multi_transaction_two_missing_asks_one_at_a_time_and_followup_saves_no_duplicates(
+        self,
+    ) -> None:
+        conv_id = "conv-multi-001"
+        payload = {
+            "intent": "add_transaction",
+            "transactions": [
+                {
+                    "description": "Coffee",
+                    "amount": 200,
+                    "type": "expense",
+                    "category": "Food",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": None,
+                    "amount": 500,
+                    "type": "expense",
+                    "category": "Transport",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": None,
+                    "amount": 800,
+                    "type": "expense",
+                    "category": "Shopping",
+                    "date": "2026-11-15",
+                },
+            ],
+        }
+
+        with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
+            first = self.client.post(
+                "/chat",
+                json={
+                    "message": "Spent 200 on coffee, 500, and 800",
+                    "conversation_id": conv_id,
+                },
+            )
+
+        self.assertEqual(first.status_code, 200)
+        first_body = first.json()
+        self.assertEqual(len(get_transactions()), 1)
+        self.assertIn("Coffee", first_body["response"])
+        self.assertIn("₹200", first_body["response"])
+        self.assertIn("₹500", first_body["response"])
+        self.assertNotIn("₹800", first_body["response"])
+
+        def fail_if_called(*_args, **_kwargs):
+            raise AssertionError("run_analyzer must not be called for pending follow-up")
+
+        with patch.object(main, "run_analyzer", side_effect=fail_if_called):
+            second = self.client.post(
+                "/chat",
+                json={"message": "Cab", "conversation_id": conv_id},
+            )
+
+        self.assertEqual(second.status_code, 200)
+        second_body = second.json()
+        self.assertEqual(second_body.get("transactions_added"), 1)
+        self.assertTrue(second_body.get("awaiting_transaction_description"))
+        self.assertIn("₹800", second_body["response"])
+        saved_after_second = get_transactions()
+        self.assertEqual(len(saved_after_second), 2)
+        self.assertEqual(
+            sorted(t["description"] for t in saved_after_second),
+            ["Cab", "Coffee"],
+        )
+
+        with patch.object(main, "run_analyzer", side_effect=fail_if_called):
+            third = self.client.post(
+                "/chat",
+                json={"message": "Groceries", "conversation_id": conv_id},
+            )
+
+        self.assertEqual(third.status_code, 200)
+        third_body = third.json()
+        self.assertEqual(third_body.get("transactions_added"), 1)
+        self.assertFalse(third_body.get("awaiting_transaction_description", False))
+        self.assertIsNone(main.pending_workflows.get(conv_id))
+        saved_final = get_transactions()
+        self.assertEqual(len(saved_final), 3)
+        self.assertEqual(
+            sorted(t["description"] for t in saved_final),
+            ["Cab", "Coffee", "Groceries"],
+        )
+
+    def test_multi_transaction_all_missing_saves_nothing_and_asks_one_at_a_time(
+        self,
+    ) -> None:
+        conv_id = "conv-multi-002"
+        payload = {
+            "intent": "add_transaction",
+            "transactions": [
+                {
+                    "description": None,
+                    "amount": 500,
+                    "type": "expense",
+                    "category": "Other",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": None,
+                    "amount": 800,
+                    "type": "expense",
+                    "category": "Other",
+                    "date": "2026-11-15",
+                },
+            ],
+        }
+
+        with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
+            first = self.client.post(
+                "/chat",
+                json={
+                    "message": "I spent 500 and 800",
+                    "conversation_id": conv_id,
+                },
+            )
+
+        self.assertEqual(first.status_code, 200)
+        first_body = first.json()
         self.assertEqual(len(get_transactions()), 0)
-        self.assertEqual(body.get("transactions_added", 0), 0)
-        self.assertIn("resend", body["response"].lower())
+        self.assertTrue(first_body.get("awaiting_transaction_description"))
+        self.assertIn("₹500", first_body["response"])
+        self.assertNotIn("₹800", first_body["response"])
+
+        second = self.client.post(
+            "/chat",
+            json={"message": "Cab", "conversation_id": conv_id},
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(len(get_transactions()), 1)
+        self.assertIn("₹800", second.json()["response"])
+
+        third = self.client.post(
+            "/chat",
+            json={"message": "Groceries", "conversation_id": conv_id},
+        )
+        self.assertEqual(third.status_code, 200)
+        self.assertEqual(len(get_transactions()), 2)
+        self.assertIsNone(main.pending_workflows.get(conv_id))
+
+    def test_multi_transaction_cancel_drops_remaining_and_keeps_saved(self) -> None:
+        conv_id = "conv-multi-003"
+        payload = {
+            "intent": "add_transaction",
+            "transactions": [
+                {
+                    "description": "Coffee",
+                    "amount": 200,
+                    "type": "expense",
+                    "category": "Food",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": None,
+                    "amount": 500,
+                    "type": "expense",
+                    "category": "Transport",
+                    "date": "2026-11-15",
+                },
+                {
+                    "description": None,
+                    "amount": 800,
+                    "type": "expense",
+                    "category": "Shopping",
+                    "date": "2026-11-15",
+                },
+            ],
+        }
+
+        with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
+            first = self.client.post(
+                "/chat",
+                json={
+                    "message": "Spent 200 on coffee, 500, and 800",
+                    "conversation_id": conv_id,
+                },
+            )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(len(get_transactions()), 1)
+
+        cancelled = self.client.post(
+            "/chat",
+            json={"message": "cancel", "conversation_id": conv_id},
+        )
+        self.assertEqual(cancelled.status_code, 200)
+        cancelled_body = cancelled.json()
+        self.assertIn("remain", cancelled_body["response"].lower())
+        self.assertIsNone(main.pending_workflows.get(conv_id))
+        saved = get_transactions()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["description"], "Coffee")
 
     def test_multi_transaction_rollback_on_failure(self) -> None:
         payload = {
