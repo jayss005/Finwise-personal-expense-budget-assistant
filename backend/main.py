@@ -298,7 +298,8 @@ def duplicate_confirmation_question(transaction: dict[str, Any]) -> str:
     tx_type = transaction.get("type") or "transaction"
     return (
         f"This looks like a duplicate {tx_type}: {desc} ({amount} on {tx_date}). "
-        "Do you still want to save it? Reply 'yes' to save or 'no' to skip."
+        "Do you still want to save it? Reply 'yes' to save, 'no' to skip, "
+        "or 'cancel' to drop remaining items."
     )
 
 
@@ -498,6 +499,25 @@ def handle_pending_workflow(
 ) -> dict[str, Any]:
     cleaned_reply = reply.strip()
 
+    if is_cancel_message(cleaned_reply):
+        pending_workflows.clear(conversation_id)
+        if workflow.kind in {"transaction_description", "transaction_duplicate"}:
+            if workflow.slots.get("has_saved_transactions"):
+                msg = (
+                    "Okay, I dropped the remaining unsaved items. "
+                    "The transactions that were already saved remain."
+                )
+            else:
+                msg = "Okay, I did not record that transaction."
+        elif workflow.kind == "delete_confirmation":
+            msg = "Okay, I did not delete that transaction."
+        else:
+            msg = "Okay, I cancelled that request."
+        return {
+            "response": msg,
+            "conversation_id": conversation_id,
+        }
+
     if workflow.kind == "transaction_duplicate":
         transaction = dict(workflow.slots["transaction"])
         remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
@@ -518,7 +538,7 @@ def handle_pending_workflow(
                 transactions_added=1,
             )
 
-        if normalized == "no" or is_cancel_message(cleaned_reply):
+        if normalized == "no":
             return _advance_transaction_workflow(
                 conversation_id,
                 workflow.original_message,
@@ -531,29 +551,10 @@ def handle_pending_workflow(
 
         return {
             "response": (
-                "Please reply 'yes' to save or 'no' to skip. "
+                "Please reply 'yes' to save, 'no' to skip, or 'cancel' to drop remaining items. "
                 f"{duplicate_confirmation_question(transaction)}"
             ),
             "pending_workflow": workflow.kind,
-            "conversation_id": conversation_id,
-        }
-
-    if is_cancel_message(cleaned_reply):
-        pending_workflows.clear(conversation_id)
-        if workflow.kind == "transaction_description":
-            if workflow.slots.get("has_saved_transactions"):
-                msg = (
-                    "Okay, I dropped the remaining unsaved items. "
-                    "The transactions that were already saved remain."
-                )
-            else:
-                msg = "Okay, I did not record that transaction."
-        elif workflow.kind == "delete_confirmation":
-            msg = "Okay, I did not delete that transaction."
-        else:
-            msg = "Okay, I cancelled that request."
-        return {
-            "response": msg,
             "conversation_id": conversation_id,
         }
 

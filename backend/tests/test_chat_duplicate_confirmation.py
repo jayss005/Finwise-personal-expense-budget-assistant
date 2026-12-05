@@ -386,7 +386,7 @@ class ChatDuplicateConfirmationTests(unittest.TestCase):
         self.assertIsNone(main.pending_workflows.get(conv_no))
         self.assertEqual(len(get_transactions()), 6)
 
-        # Case 3: reply "cancel" at duplicate prompts skips them, then describe 500
+        # Case 3: reply "cancel" at duplicate prompt drops all remaining unsaved items
         conv_cancel_dup = "conv-3exp-cancel-dup"
         with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
             self.client.post(
@@ -397,15 +397,11 @@ class ChatDuplicateConfirmationTests(unittest.TestCase):
                 },
             )
         c2 = self.client.post("/chat", json={"message": "cancel", "conversation_id": conv_cancel_dup})
-        self.assertEqual(c2.json().get("pending_workflow"), "transaction_duplicate")
-        c3 = self.client.post("/chat", json={"message": "cancel", "conversation_id": conv_cancel_dup})
-        self.assertEqual(c3.json().get("pending_workflow"), "transaction_description")
-        c4 = self.client.post("/chat", json={"message": "Bus", "conversation_id": conv_cancel_dup})
-        self.assertEqual(c4.status_code, 200)
+        self.assertEqual(c2.status_code, 200)
         self.assertIsNone(main.pending_workflows.get(conv_cancel_dup))
-        self.assertEqual(len(get_transactions()), 7)
+        self.assertEqual(len(get_transactions()), 6)
 
-        # Case 4: reply "cancel" at description prompt cancels pending workflow
+        # Case 4: reply "cancel" at description prompt drops remaining unsaved items
         conv_cancel_desc = "conv-3exp-cancel-desc"
         with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
             self.client.post(
@@ -420,7 +416,7 @@ class ChatDuplicateConfirmationTests(unittest.TestCase):
         cd4 = self.client.post("/chat", json={"message": "cancel", "conversation_id": conv_cancel_desc})
         self.assertEqual(cd4.status_code, 200)
         self.assertIsNone(main.pending_workflows.get(conv_cancel_desc))
-        self.assertEqual(len(get_transactions()), 7)
+        self.assertEqual(len(get_transactions()), 6)
 
     def test_juice_fruit_duplicates_then_snacks_description_and_no_cancel(
         self,
@@ -528,7 +524,7 @@ class ChatDuplicateConfirmationTests(unittest.TestCase):
         self.assertEqual(len(rows_after_no), 6)
         self.assertEqual(sum(1 for r in rows_after_no if r["amount"] == 520.0), 2)
 
-        # Reply "cancel" at duplicate prompt skips it, and "cancel" at description cancels
+        # Reply "cancel" at duplicate prompt drops all remaining unsaved items and keeps saved ones
         conv_cancel = "conv-jfs-cancel"
         with patch.object(main, "run_analyzer", return_value=json.dumps(payload)):
             self.client.post(
@@ -538,11 +534,10 @@ class ChatDuplicateConfirmationTests(unittest.TestCase):
                     "conversation_id": conv_cancel,
                 },
             )
-        c2 = self.client.post("/chat", json={"message": "cancel", "conversation_id": conv_cancel})
+        c2 = self.client.post("/chat", json={"message": "yes", "conversation_id": conv_cancel})
         self.assertEqual(c2.json().get("pending_workflow"), "transaction_duplicate")
         c3 = self.client.post("/chat", json={"message": "cancel", "conversation_id": conv_cancel})
-        self.assertEqual(c3.json().get("pending_workflow"), "transaction_description")
-        c4 = self.client.post("/chat", json={"message": "cancel", "conversation_id": conv_cancel})
-        self.assertEqual(c4.status_code, 200)
+        self.assertEqual(c3.status_code, 200)
+        self.assertIn("remain", c3.json()["response"].lower())
         self.assertIsNone(main.pending_workflows.get(conv_cancel))
-        self.assertEqual(len(get_transactions()), 6)
+        self.assertEqual(len(get_transactions()), 7)
