@@ -66,6 +66,11 @@ def transaction_response(transaction):
 def budget_response(budget):
     category = budget.get("category", "category")
     amount = budget.get("amount", 0)
+    if budget.get("updated") and budget.get("old_amount") is not None:
+        return (
+            f"Budget updated. Your {category} budget was updated from "
+            f"{format_amount(budget['old_amount'])} to {format_amount(amount)}."
+        )
 
     return (
         f"Budget set. Your {category} budget is "

@@ -662,9 +662,9 @@ def handle_pending_workflow(
 
         pending_workflows.clear(conversation_id)
         category = workflow.slots["category"]
-        add_budget(category, amount)
+        saved_budget = add_budget(category, amount)
         return {
-            "response": budget_response({"category": category, "amount": amount}),
+            "response": budget_response(saved_budget),
             "conversation_id": conversation_id,
         }
 
@@ -1483,13 +1483,13 @@ def chat(request: ChatRequest):
                 "conversation_id": conversation_id,
             }
 
-        add_budget(
+        saved_budget = add_budget(
             budget["category"],
             budget["amount"]
         )
 
         return {
-            "response": budget_response(budget),
+            "response": budget_response(saved_budget),
             "conversation_id": conversation_id,
         }
 

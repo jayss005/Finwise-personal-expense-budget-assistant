@@ -34,6 +34,23 @@ def init_db():
         )
     """)
 
+    cursor = db.execute("""
+        DELETE FROM budgets
+        WHERE id NOT IN (
+            SELECT MAX(id)
+            FROM budgets
+            GROUP BY lower(trim(category))
+        )
+    """)
+    merged_count = cursor.rowcount
+    if merged_count > 0:
+        print(f"Merged {merged_count} duplicate budget rows.")
+
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_budgets_category_unique
+        ON budgets (lower(trim(category)))
+    """)
+
     db.execute("""
         CREATE TABLE IF NOT EXISTS goals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

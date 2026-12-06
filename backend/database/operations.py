@@ -174,15 +174,49 @@ def clear_transactions():
 
 
 def add_budget(category, amount):
+    normalized_category = category.strip()
     db = get_db()
+
+    existing = db.execute(
+        """
+        SELECT id, category, amount
+        FROM budgets
+        WHERE lower(trim(category)) = lower(?)
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (normalized_category,)
+    ).fetchone()
+
+    if existing:
+        budget_id, existing_category, old_amount = existing
+        clean_category = existing_category.strip()
+        db.execute(
+            "UPDATE budgets SET category = ?, amount = ? WHERE id = ?",
+            (clean_category, amount, budget_id)
+        )
+        db.commit()
+        db.close()
+        return {
+            "updated": True,
+            "category": clean_category,
+            "old_amount": old_amount,
+            "amount": amount,
+        }
 
     db.execute(
         "INSERT INTO budgets (category, amount) VALUES (?, ?)",
-        (category, amount)
+        (normalized_category, amount)
     )
 
     db.commit()
     db.close()
+    return {
+        "updated": False,
+        "category": normalized_category,
+        "old_amount": None,
+        "amount": amount,
+    }
 
 
 def get_budgets():
