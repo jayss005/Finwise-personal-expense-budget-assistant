@@ -148,6 +148,8 @@ class TransactionUpdatePayload(BaseModel):
     amount: float | None = None
     category: str | None = Field(default=None, min_length=1, max_length=100)
     frequency: Literal["one_time", "recurring", "variable_recurring", "emi"] | None = None
+    type: str | None = None
+    goal_id: int | None = None
 
     @field_validator("amount")
     @classmethod
@@ -934,10 +936,13 @@ def delete_goal_api(goal_id: int):
 
 @app.put("/transactions/{transaction_id}")
 def update_transaction_api(transaction_id: int, data: TransactionUpdatePayload):
-    updated = update_transaction(
-        transaction_id,
-        data.model_dump(exclude_unset=True)
-    )
+    try:
+        updated = update_transaction(
+            transaction_id,
+            data.model_dump(exclude_unset=True)
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
     if not updated:
         raise HTTPException(status_code=404, detail="Transaction not found.")
@@ -1684,19 +1689,46 @@ def chat(request: ChatRequest):
 
         amount = goal["current"]
 
-        update_goal_progress(
+        if amount <= 0:
+            return {
+                "response": "Contribution amount must be greater than zero.",
+                "conversation_id": conversation_id,
+            }
+
+        updated_goal = update_goal_progress(
             existing_goal["id"],
             amount
         )
+        if not updated_goal:
+            return {
+                "response": (
+                    f"I couldn't find a goal named "
+                    f"'{goal['name']}'. Please create the goal first."
+                ),
+                "conversation_id": conversation_id,
+            }
 
-        new_current = existing_goal["current"] + amount
+        new_current = updated_goal["current"]
+        target = updated_goal["target"]
+
+        if target is not None and new_current > target:
+            over_by = new_current - target
+            return {
+                "response": (
+                    f"₹{amount:,.0f} added to your "
+                    f"{updated_goal['name']} goal. "
+                    f"You have now saved ₹{new_current:,.0f} "
+                    f"out of ₹{target:,.0f} — your goal is now over target by ₹{over_by:,.0f}."
+                ),
+                "conversation_id": conversation_id,
+            }
 
         return {
             "response": (
                 f"₹{amount:,.0f} added to your "
-                f"{existing_goal['name']} goal. "
+                f"{updated_goal['name']} goal. "
                 f"You have now saved ₹{new_current:,.0f} "
-                f"out of ₹{existing_goal['target']:,.0f}."
+                f"out of ₹{target:,.0f}."
             ),
             "conversation_id": conversation_id,
         }
@@ -1762,10 +1794,17 @@ def chat(request: ChatRequest):
                 "conversation_id": conversation_id,
             }
 
-        updated = update_transaction(
-            transaction_id,
-            cleaned_update,
-        )
+        try:
+            updated = update_transaction(
+                transaction_id,
+                cleaned_update,
+            )
+        except ValueError as error:
+            return {
+                "response": str(error),
+                "conversation_id": conversation_id,
+            }
+
         if not updated:
             return {
                 "response": f"Transaction #{transaction_id} was not found.",

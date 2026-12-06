@@ -22,9 +22,17 @@ def init_db():
             total_amount REAL,
             installment_amount REAL,
             installments_total INTEGER,
-            installments_paid INTEGER DEFAULT 0
+            installments_paid INTEGER DEFAULT 0,
+            goal_id INTEGER
         )
     """)
+
+    tx_columns = [
+        row[1]
+        for row in db.execute("PRAGMA table_info(transactions)").fetchall()
+    ]
+    if "goal_id" not in tx_columns:
+        db.execute("ALTER TABLE transactions ADD COLUMN goal_id INTEGER")
 
     db.execute("""
         CREATE TABLE IF NOT EXISTS budgets (

@@ -8,8 +8,8 @@ def add_transactions(transactions):
             db.execute("""
                 INSERT INTO transactions
                 (description, amount, type, category, frequency, date,
-                 total_amount, installment_amount, installments_total, installments_paid)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 total_amount, installment_amount, installments_total, installments_paid, goal_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 data["description"],
                 data["amount"],
@@ -20,7 +20,8 @@ def add_transactions(transactions):
                 data.get("total_amount"),
                 data.get("installment_amount"),
                 data.get("installments_total"),
-                data.get("installments_paid", 0)
+                data.get("installments_paid", 0),
+                data.get("goal_id")
             ))
         db.commit()
     except Exception:
@@ -41,7 +42,7 @@ def get_transactions():
         SELECT id, description, amount, type, category,
                frequency, date, total_amount,
                installment_amount, installments_total,
-               installments_paid
+               installments_paid, goal_id
         FROM transactions
         ORDER BY id DESC
     """).fetchall()
@@ -60,7 +61,8 @@ def get_transactions():
             "total_amount": r[7],
             "installment_amount": r[8],
             "installments_total": r[9],
-            "installments_paid": r[10]
+            "installments_paid": r[10],
+            "goal_id": r[11]
         }
         for r in rows
     ]
@@ -95,7 +97,7 @@ def get_transaction_by_id(transaction_id):
         SELECT id, description, amount, type, category,
                frequency, date, total_amount,
                installment_amount, installments_total,
-               installments_paid
+               installments_paid, goal_id
         FROM transactions
         WHERE id = ?
     """, (transaction_id,)).fetchone()
@@ -116,25 +118,49 @@ def get_transaction_by_id(transaction_id):
         "total_amount": row[7],
         "installment_amount": row[8],
         "installments_total": row[9],
-        "installments_paid": row[10]
+        "installments_paid": row[10],
+        "goal_id": row[11]
     }
 
 
 def delete_transaction(transaction_id):
     db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT amount, goal_id FROM transactions WHERE id = ?",
+            (transaction_id,),
+        ).fetchone()
+        if not row:
+            db.rollback()
+            return False
 
-    cursor = db.execute(
-        "DELETE FROM transactions WHERE id = ?",
-        (transaction_id,)
-    )
+        amount, goal_id = row
+        cursor = db.execute(
+            "DELETE FROM transactions WHERE id = ?",
+            (transaction_id,),
+        )
+        if goal_id is not None:
+            db.execute(
+                "UPDATE goals SET current = MAX(0, current - ?) WHERE id = ?",
+                (amount, goal_id),
+            )
 
-    db.commit()
-    db.close()
-
-    return cursor.rowcount > 0
+        db.commit()
+        return cursor.rowcount > 0
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def update_transaction(transaction_id, data):
+    if "type" in data:
+        raise ValueError("Changing transaction type is not allowed.")
+    if "goal_id" in data:
+        raise ValueError("Setting or changing goal_id on a transaction is not allowed.")
+
     allowed_fields = {
         "description",
         "amount",
@@ -151,26 +177,63 @@ def update_transaction(transaction_id, data):
         return False
 
     db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT amount, goal_id FROM transactions WHERE id = ?",
+            (transaction_id,),
+        ).fetchone()
+        if not row:
+            db.rollback()
+            return False
 
-    assignments = ", ".join(f"{field} = ?" for field in updates)
-    values = [*updates.values(), transaction_id]
+        old_amount, goal_id = row
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        values = [*updates.values(), transaction_id]
 
-    cursor = db.execute(
-        f"UPDATE transactions SET {assignments} WHERE id = ?",
-        values
-    )
+        cursor = db.execute(
+            f"UPDATE transactions SET {assignments} WHERE id = ?",
+            values
+        )
 
-    db.commit()
-    db.close()
+        if goal_id is not None and "amount" in updates:
+            diff = updates["amount"] - old_amount
+            db.execute(
+                "UPDATE goals SET current = MAX(0, current + ?) WHERE id = ?",
+                (diff, goal_id),
+            )
 
-    return cursor.rowcount > 0
+        db.commit()
+        return cursor.rowcount > 0
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def clear_transactions():
     db = get_db()
-    db.execute("DELETE FROM transactions")
-    db.commit()
-    db.close()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        linked = db.execute("""
+            SELECT goal_id, COALESCE(SUM(amount), 0)
+            FROM transactions
+            WHERE goal_id IS NOT NULL
+            GROUP BY goal_id
+        """).fetchall()
+        db.execute("DELETE FROM transactions")
+        for goal_id, total_amount in linked:
+            db.execute(
+                "UPDATE goals SET current = MAX(0, current - ?) WHERE id = ?",
+                (total_amount, goal_id),
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def add_budget(category, amount):
@@ -284,16 +347,59 @@ def add_goal(name, target, current=0, deadline=None):
         db.close()
 
 def update_goal_progress(goal_id, amount):
+    if amount is None or amount <= 0:
+        raise ValueError("Contribution amount must be greater than zero.")
+
     db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        goal_row = db.execute(
+            "SELECT id, name, target, current, deadline FROM goals WHERE id = ?",
+            (goal_id,),
+        ).fetchone()
+        if not goal_row:
+            db.rollback()
+            return None
 
-    db.execute("""
-        UPDATE goals
-        SET current = current + ?
-        WHERE id = ?
-    """, (amount, goal_id))
+        goal_name = goal_row[1]
+        db.execute("""
+            UPDATE goals
+            SET current = current + ?
+            WHERE id = ?
+        """, (amount, goal_id))
 
-    db.commit()
-    db.close()
+        db.execute("""
+            INSERT INTO transactions
+            (description, amount, type, category, frequency, date,
+             total_amount, installment_amount, installments_total, installments_paid, goal_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            f"Contribution to {goal_name}",
+            amount,
+            "saving",
+            "Savings",
+            "one_time",
+            str(date.today()),
+            None,
+            None,
+            None,
+            0,
+            goal_id,
+        ))
+
+        db.commit()
+        return {
+            "id": goal_row[0],
+            "name": goal_name,
+            "target": goal_row[2],
+            "current": goal_row[3] + amount,
+            "deadline": goal_row[4],
+        }
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 def find_goal_by_name(name, db=None):
     target_norm = normalize_goal_name(name)
@@ -401,23 +507,38 @@ def get_financial_summary(month=None):
 
 def delete_goal(goal_id):
     db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        cursor = db.execute(
+            "DELETE FROM goals WHERE id = ?",
+            (goal_id,)
+        )
+        if cursor.rowcount == 0:
+            db.rollback()
+            return False
 
-    cursor = db.execute(
-        "DELETE FROM goals WHERE id = ?",
-        (goal_id,)
-    )
-
-    db.commit()
-    db.close()
-
-    return cursor.rowcount > 0
+        db.execute(
+            "UPDATE transactions SET goal_id = NULL WHERE goal_id = ?",
+            (goal_id,)
+        )
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
   
 def reset_all_data():
     db = get_db()
-
-    db.execute("DELETE FROM transactions")
-    db.execute("DELETE FROM budgets")
-    db.execute("DELETE FROM goals")
-
-    db.commit()
-    db.close()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM transactions")
+        db.execute("DELETE FROM budgets")
+        db.execute("DELETE FROM goals")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
