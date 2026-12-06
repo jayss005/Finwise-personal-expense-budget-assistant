@@ -13,6 +13,7 @@ WorkflowKind = Literal[
     "what_if_amount",
     "budget_amount",
     "goal_target",
+    "goal_name",
     "delete_confirmation",
 ]
 

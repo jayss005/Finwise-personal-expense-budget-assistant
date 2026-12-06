@@ -238,17 +238,50 @@ def get_budgets():
     ]
 
 
+def clean_goal_name(name):
+    return " ".join((name or "").strip().split())
+
+
+def normalize_goal_name(name):
+    return clean_goal_name(name).lower()
+
+
 def add_goal(name, target, current=0, deadline=None):
+    cleaned_name = clean_goal_name(name)
     db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        existing = find_goal_by_name(cleaned_name, db=db)
+        if existing:
+            db.rollback()
+            return {
+                "created": False,
+                "goal": None,
+                "existing": existing,
+            }
 
-    db.execute("""
-        INSERT INTO goals
-        (name, target, current, deadline)
-        VALUES (?, ?, ?, ?)
-    """, (name, target, current, deadline))
-
-    db.commit()
-    db.close()
+        cursor = db.execute("""
+            INSERT INTO goals
+            (name, target, current, deadline)
+            VALUES (?, ?, ?, ?)
+        """, (cleaned_name, target, current, deadline))
+        db.commit()
+        return {
+            "created": True,
+            "goal": {
+                "id": cursor.lastrowid,
+                "name": cleaned_name,
+                "target": target,
+                "current": current,
+                "deadline": deadline,
+            },
+            "existing": None,
+        }
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 def update_goal_progress(goal_id, amount):
     db = get_db()
@@ -262,28 +295,36 @@ def update_goal_progress(goal_id, amount):
     db.commit()
     db.close()
 
-def find_goal_by_name(name):
-    db = get_db()
-
-    row = db.execute("""
-        SELECT id, name, target, current, deadline
-        FROM goals
-        WHERE LOWER(name) = LOWER(?)
-        LIMIT 1
-    """, (name,)).fetchone()
-
-    db.close()
-
-    if not row:
+def find_goal_by_name(name, db=None):
+    target_norm = normalize_goal_name(name)
+    if not target_norm:
         return None
 
-    return {
-        "id": row[0],
-        "name": row[1],
-        "target": row[2],
-        "current": row[3],
-        "deadline": row[4]
-    }
+    own_db = db is None
+    if own_db:
+        db = get_db()
+
+    try:
+        rows = db.execute("""
+            SELECT id, name, target, current, deadline
+            FROM goals
+            ORDER BY id ASC
+        """).fetchall()
+    finally:
+        if own_db:
+            db.close()
+
+    for row in rows:
+        if normalize_goal_name(row[1]) == target_norm:
+            return {
+                "id": row[0],
+                "name": row[1],
+                "target": row[2],
+                "current": row[3],
+                "deadline": row[4]
+            }
+
+    return None
 
 
 def get_goals():
@@ -370,7 +411,7 @@ def delete_goal(goal_id):
     db.close()
 
     return cursor.rowcount > 0
-
+  
 def reset_all_data():
     db = get_db()
 

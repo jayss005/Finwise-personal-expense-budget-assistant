@@ -493,6 +493,90 @@ def _price_clarification_response(amount: float | None, conversation_id: str) ->
     }
 
 
+_GOAL_NAME_DISALLOWED_WORDS_RE = re.compile(
+    r"\b(?:save|spent|add|delete|update|set|want|contribute)\b",
+    re.IGNORECASE,
+)
+_GOAL_NAME_ONLY_AMOUNT_RE = re.compile(
+    r"^\s*(?:₹|rs\.?|inr|\$)?\s*[\d,]+(?:\.\d+)?(?:\s*(?:k|thousand|thousands|lakh|lakhs|lac|lacs|crore|crores|cr|million|millions|mn|billion|billions|bn|hundred|hundreds))?\s*(?:/-)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def duplicate_goal_message(existing: dict[str, Any]) -> str:
+    current_amount = existing.get("current") or 0
+    target_amount = existing.get("target") or 0
+    return (
+        f"You already have a goal '{existing['name']}' "
+        f"({format_amount(current_amount)} of {format_amount(target_amount)}). "
+        "Reply with a different name, or 'cancel'."
+    )
+
+
+def save_goal_or_prompt_name(
+    goal: dict[str, Any],
+    original_message: str,
+    month: str | None,
+    conversation_id: str,
+) -> dict[str, Any]:
+    cleaned_name = " ".join((goal.get("name") or "").strip().split())
+    pending_goal = {
+        "name": cleaned_name,
+        "target": goal["target"],
+        "current": goal.get("current") or 0,
+        "deadline": goal.get("deadline"),
+    }
+
+    if len(cleaned_name) > 100:
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="goal_name",
+                original_message=original_message,
+                month=month,
+                slots={"goal": pending_goal},
+                missing_fields=["name"],
+            ),
+        )
+        return {
+            "response": (
+                "Goal names must be 100 characters or fewer. "
+                "Please reply with a shorter name, or 'cancel'."
+            ),
+            "pending_workflow": "goal_name",
+            "conversation_id": conversation_id,
+        }
+
+    result = add_goal(
+        cleaned_name,
+        pending_goal["target"],
+        pending_goal["current"],
+        pending_goal["deadline"],
+    )
+    if not result["created"]:
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="goal_name",
+                original_message=original_message,
+                month=month,
+                slots={"goal": pending_goal},
+                missing_fields=["name"],
+            ),
+        )
+        return {
+            "response": duplicate_goal_message(result["existing"]),
+            "pending_workflow": "goal_name",
+            "conversation_id": conversation_id,
+        }
+
+    pending_workflows.clear(conversation_id)
+    return {
+        "response": goal_response(result["goal"]),
+        "conversation_id": conversation_id,
+    }
+
+
 def handle_pending_workflow(
     workflow: PendingWorkflow,
     reply: str,
@@ -680,19 +764,63 @@ def handle_pending_workflow(
                 "conversation_id": conversation_id,
             }
 
-        pending_workflows.clear(conversation_id)
         goal = dict(workflow.slots["goal"])
         goal["target"] = target
-        add_goal(
-            goal["name"],
-            target,
-            goal.get("current") or 0,
-            goal.get("deadline"),
+        return save_goal_or_prompt_name(
+            goal,
+            workflow.original_message,
+            workflow.month,
+            conversation_id,
         )
-        return {
-            "response": goal_response(goal),
-            "conversation_id": conversation_id,
-        }
+
+    if workflow.kind == "goal_name":
+        if cleaned_reply.rstrip(".!").strip().lower() == "no":
+            pending_workflows.clear(conversation_id)
+            return {
+                "response": "Okay, I did not create that goal.",
+                "conversation_id": conversation_id,
+            }
+
+        candidate_name = " ".join(cleaned_reply.split())
+        if not candidate_name:
+            return {
+                "response": "Please provide a non-empty goal name, or reply 'cancel'.",
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        if len(candidate_name) > 100:
+            return {
+                "response": (
+                    "Goal names must be 100 characters or fewer. "
+                    "Please reply with a shorter name, or 'cancel'."
+                ),
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        if (
+            _GOAL_NAME_DISALLOWED_WORDS_RE.search(candidate_name)
+            or "?" in candidate_name
+            or _GOAL_NAME_ONLY_AMOUNT_RE.match(candidate_name)
+        ):
+            return {
+                "response": (
+                    "That doesn't look like a goal name. "
+                    "Reply with a short name like 'bike fund', or 'cancel' to drop this goal."
+                ),
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+
+        goal = dict(workflow.slots["goal"])
+        goal["name"] = candidate_name
+        return save_goal_or_prompt_name(
+            goal,
+            workflow.original_message,
+            workflow.month,
+            conversation_id,
+        )
 
     if workflow.kind == "delete_confirmation":
         normalized = cleaned_reply.rstrip(".!").lower()
@@ -1497,7 +1625,7 @@ def chat(request: ChatRequest):
     if intent == "add_goal":
         goal = data.get("goal")
 
-        if not goal or not goal.get("name"):
+        if not goal or not " ".join((goal.get("name") or "").strip().split()):
             return {
                 "response": "Please provide the goal and target amount.",
                 "conversation_id": conversation_id,
@@ -1520,17 +1648,12 @@ def chat(request: ChatRequest):
                 "conversation_id": conversation_id,
             }
 
-        add_goal(
-            goal["name"],
-            goal["target"],
-            goal.get("current", 0),
-            goal.get("deadline")
+        return save_goal_or_prompt_name(
+            goal,
+            request.message,
+            request.month,
+            conversation_id,
         )
-
-        return {
-            "response": goal_response(goal),
-            "conversation_id": conversation_id,
-        }
 
     # GOAL CONTRIBUTION
     if intent == "contribute_goal":

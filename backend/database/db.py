@@ -61,5 +61,30 @@ def init_db():
         )
     """)
 
+    goal_rows = db.execute("SELECT id, name FROM goals ORDER BY id ASC").fetchall()
+    seen_goals: dict[str, list[tuple[int, str]]] = {}
+    for goal_id, goal_name in goal_rows:
+        norm_name = " ".join((goal_name or "").strip().split()).lower()
+        seen_goals.setdefault(norm_name, []).append((goal_id, goal_name))
+
+    duplicate_goals = {
+        norm_name: items for norm_name, items in seen_goals.items() if len(items) > 1
+    }
+    if duplicate_goals:
+        db.close()
+        details = "; ".join(
+            f"{norm_name!r}: " + ", ".join(f"id={gid} ({gname!r})" for gid, gname in items)
+            for norm_name, items in duplicate_goals.items()
+        )
+        raise RuntimeError(
+            f"Cannot initialize goals unique index: duplicate goal names already exist ({details}). "
+            "No goals were deleted."
+        )
+
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_name_unique
+        ON goals (lower(trim(name)))
+    """)
+
     db.commit()
     db.close()
