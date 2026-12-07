@@ -109,9 +109,19 @@ class DuplicateGoalsTests(unittest.TestCase):
 
         self.assertEqual(r2.status_code, 200)
         b2 = r2.json()
-        self.assertIsNone(b2.get("pending_workflow"))
-        self.assertIn("scooter", b2["response"])
-        self.assertIn("8,000", b2["response"])
+        self.assertEqual(b2.get("pending_workflow"), "goal_name_confirmation")
+
+        with patch.object(main, "run_analyzer", side_effect=AssertionError("analyzer must not run")):
+            r3 = self.client.post(
+                "/chat",
+                json={"message": "yes", "conversation_id": conv_id},
+            )
+
+        self.assertEqual(r3.status_code, 200)
+        b3 = r3.json()
+        self.assertIsNone(b3.get("pending_workflow"))
+        self.assertIn("scooter", b3["response"])
+        self.assertIn("8,000", b3["response"])
         self.assertIsNone(main.pending_workflows.get(conv_id))
         self.assertEqual(
             self._raw_goal_rows(),
@@ -173,13 +183,20 @@ class DuplicateGoalsTests(unittest.TestCase):
         self.assertEqual(r4.json().get("pending_workflow"), "goal_name")
         self.assertEqual(len(self._raw_goal_rows()), 2)
 
-        # Valid rename
+        # Valid rename -> enters confirmation
         r5 = self.client.post(
             "/chat",
             json={"message": "ebike", "conversation_id": conv_id},
         )
         self.assertEqual(r5.status_code, 200)
-        self.assertIsNone(r5.json().get("pending_workflow"))
+        self.assertEqual(r5.json().get("pending_workflow"), "goal_name_confirmation")
+
+        r6 = self.client.post(
+            "/chat",
+            json={"message": "yes", "conversation_id": conv_id},
+        )
+        self.assertEqual(r6.status_code, 200)
+        self.assertIsNone(r6.json().get("pending_workflow"))
         self.assertIsNone(main.pending_workflows.get(conv_id))
         self.assertEqual(
             self._raw_goal_rows(),
@@ -211,7 +228,14 @@ class DuplicateGoalsTests(unittest.TestCase):
             json={"message": "short goal", "conversation_id": conv_id},
         )
         self.assertEqual(r2.status_code, 200)
-        self.assertIsNone(r2.json().get("pending_workflow"))
+        self.assertEqual(r2.json().get("pending_workflow"), "goal_name_confirmation")
+
+        r3 = self.client.post(
+            "/chat",
+            json={"message": "yes", "conversation_id": conv_id},
+        )
+        self.assertEqual(r3.status_code, 200)
+        self.assertIsNone(r3.json().get("pending_workflow"))
         self.assertEqual(
             self._raw_goal_rows(),
             [(1, "short goal", 12000.0, 0.0, None)],
@@ -278,13 +302,20 @@ class DuplicateGoalsTests(unittest.TestCase):
             [(1, "bike", 5000.0, 1000.0, None)],
         )
 
-        # Provide new name -> should save with the target from step 2
+        # Provide new name -> enters confirmation, then "yes" saves with target from step 2
         r3 = self.client.post(
             "/chat",
             json={"message": "motorcycle", "conversation_id": conv_id},
         )
         self.assertEqual(r3.status_code, 200)
-        self.assertIsNone(r3.json().get("pending_workflow"))
+        self.assertEqual(r3.json().get("pending_workflow"), "goal_name_confirmation")
+
+        r4 = self.client.post(
+            "/chat",
+            json={"message": "yes", "conversation_id": conv_id},
+        )
+        self.assertEqual(r4.status_code, 200)
+        self.assertIsNone(r4.json().get("pending_workflow"))
         self.assertIsNone(main.pending_workflows.get(conv_id))
         self.assertEqual(
             self._raw_goal_rows(),
@@ -432,13 +463,20 @@ class DuplicateGoalsTests(unittest.TestCase):
                 [(1, "bike", 5000.0, 1000.0, None)],
             )
 
-        # Valid reply after invalid ones saves with preserved target, current, deadline
+        # Valid reply after invalid ones enters confirmation; "yes" saves with preserved target, current, deadline
         r_valid = self.client.post(
             "/chat",
             json={"message": "bike for brother", "conversation_id": conv_id},
         )
         self.assertEqual(r_valid.status_code, 200)
-        self.assertIsNone(r_valid.json().get("pending_workflow"))
+        self.assertEqual(r_valid.json().get("pending_workflow"), "goal_name_confirmation")
+
+        r_confirm = self.client.post(
+            "/chat",
+            json={"message": "yes", "conversation_id": conv_id},
+        )
+        self.assertEqual(r_confirm.status_code, 200)
+        self.assertIsNone(r_confirm.json().get("pending_workflow"))
         self.assertIsNone(main.pending_workflows.get(conv_id))
         self.assertEqual(
             self._raw_goal_rows(),
@@ -469,7 +507,14 @@ class DuplicateGoalsTests(unittest.TestCase):
             json={"message": "Trip 2027", "conversation_id": conv_trip},
         )
         self.assertEqual(r2.status_code, 200)
-        self.assertIsNone(r2.json().get("pending_workflow"))
+        self.assertEqual(r2.json().get("pending_workflow"), "goal_name_confirmation")
+
+        r3 = self.client.post(
+            "/chat",
+            json={"message": "yes", "conversation_id": conv_trip},
+        )
+        self.assertEqual(r3.status_code, 200)
+        self.assertIsNone(r3.json().get("pending_workflow"))
         self.assertEqual(
             self._raw_goal_rows(),
             [

@@ -475,7 +475,13 @@ class PendingWorkflowDropTests(unittest.TestCase):
                 "/chat",
                 json={"message": "Gaming Laptop", "conversation_id": conv_goal},
             )
-        self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.json().get("pending_workflow"), "goal_name_confirmation")
+            r3 = self.client.post(
+                "/chat",
+                json={"message": "yes", "conversation_id": conv_goal},
+            )
+        self.assertEqual(r3.status_code, 200)
         self.assertEqual(mock_analyzer.call_count, 0)
         self.assertIsNone(main.pending_workflows.get(conv_goal))
         self.assertEqual([g["name"] for g in get_goals()], ["Laptop", "Gaming Laptop"])

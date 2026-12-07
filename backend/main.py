@@ -9,6 +9,7 @@ from typing import Literal
 import json
 import time
 import re
+import string
 import math
 from fastapi import UploadFile, File, Form
 import tempfile
@@ -503,6 +504,21 @@ _GOAL_NAME_ONLY_AMOUNT_RE = re.compile(
     r"^\s*(?:₹|rs\.?|inr|\$)?\s*[\d,]+(?:\.\d+)?(?:\s*(?:k|thousand|thousands|lakh|lakhs|lac|lacs|crore|crores|cr|million|millions|mn|billion|billions|bn|hundred|hundreds))?\s*(?:/-)?\s*$",
     re.IGNORECASE,
 )
+_GOAL_NAME_FILLER_WORDS = frozenset({
+    "wait",
+    "ok",
+    "okay",
+    "hmm",
+    "sure",
+    "fine",
+    "yes",
+    "nothing",
+    "skip",
+    "stop",
+    "hi",
+    "hello",
+    "thanks",
+})
 
 
 def duplicate_goal_message(existing: dict[str, Any]) -> str:
@@ -524,7 +540,7 @@ def save_goal_or_prompt_name(
     cleaned_name = " ".join((goal.get("name") or "").strip().split())
     pending_goal = {
         "name": cleaned_name,
-        "target": goal["target"],
+        "target": goal.get("target"),
         "current": goal.get("current") or 0,
         "deadline": goal.get("deadline"),
     }
@@ -917,8 +933,10 @@ def handle_pending_workflow(
                 "conversation_id": conversation_id,
             }
 
+        normalized_filler = candidate_name.rstrip(string.punctuation).strip().lower()
         if (
-            _GOAL_NAME_DISALLOWED_WORDS_RE.search(candidate_name)
+            normalized_filler in _GOAL_NAME_FILLER_WORDS
+            or _GOAL_NAME_DISALLOWED_WORDS_RE.search(candidate_name)
             or "?" in candidate_name
             or _GOAL_NAME_ONLY_AMOUNT_RE.match(candidate_name)
         ):
@@ -932,13 +950,77 @@ def handle_pending_workflow(
             }
 
         goal = dict(workflow.slots["goal"])
-        goal["name"] = candidate_name
-        return save_goal_or_prompt_name(
-            goal,
-            workflow.original_message,
-            workflow.month,
+        pending_goal = {
+            "name": candidate_name,
+            "target": goal.get("target"),
+            "current": goal.get("current") or 0,
+            "deadline": goal.get("deadline"),
+        }
+        existing = find_goal_by_name(candidate_name)
+        if existing is not None:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="goal_name",
+                    original_message=workflow.original_message,
+                    month=workflow.month,
+                    slots={"goal": pending_goal},
+                    missing_fields=["name"],
+                ),
+            )
+            return {
+                "response": duplicate_goal_message(existing),
+                "pending_workflow": "goal_name",
+                "conversation_id": conversation_id,
+            }
+
+        pending_workflows.save(
             conversation_id,
+            PendingWorkflow(
+                kind="goal_name_confirmation",
+                original_message=workflow.original_message,
+                month=workflow.month,
+                slots={"goal": pending_goal},
+                missing_fields=[],
+            ),
         )
+        target = pending_goal.get("target")
+        if target is not None:
+            confirm_msg = (
+                f"Save the goal as '{candidate_name}' with a target of "
+                f"{format_amount(target)}? Reply yes to save, or no to cancel."
+            )
+        else:
+            confirm_msg = (
+                f"Save the goal as '{candidate_name}'? Reply yes to save, or no to cancel."
+            )
+        return {
+            "response": confirm_msg,
+            "pending_workflow": "goal_name_confirmation",
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind == "goal_name_confirmation":
+        normalized = cleaned_reply.rstrip(".!").strip().lower()
+        if normalized == "yes":
+            goal = dict(workflow.slots["goal"])
+            return save_goal_or_prompt_name(
+                goal,
+                workflow.original_message,
+                workflow.month,
+                conversation_id,
+            )
+        if normalized == "no":
+            pending_workflows.clear(conversation_id)
+            return {
+                "response": "Okay, I did not create that goal.",
+                "conversation_id": conversation_id,
+            }
+        return {
+            "response": "Reply yes to save, or no to cancel.",
+            "pending_workflow": workflow.kind,
+            "conversation_id": conversation_id,
+        }
 
     if workflow.kind == "delete_confirmation":
         normalized = cleaned_reply.rstrip(".!").lower()
