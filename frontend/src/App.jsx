@@ -1789,6 +1789,8 @@ console.log("Transactions:", transactions);
 };
 
 const clearChat = () => {
+  conversationIdRef.current =
+    globalThis.crypto?.randomUUID?.() ?? `finwise-${Date.now()}-${Math.random()}`;
   setMessages([
     {
       sender: "assistant",

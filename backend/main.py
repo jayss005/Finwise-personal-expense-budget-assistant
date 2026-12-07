@@ -579,6 +579,122 @@ def save_goal_or_prompt_name(
     }
 
 
+_DROPPABLE_AMOUNT_WORKFLOW_KINDS = frozenset({
+    "affordability_amount",
+    "what_if_amount",
+    "budget_amount",
+    "goal_target",
+})
+
+_AMOUNT_NEW_REQUEST_START_RE = re.compile(
+    r"^(?:how|what|when|why|which|can|could|should|would|show|tell|list)\b",
+    re.IGNORECASE,
+)
+
+_DESCRIPTION_NEW_REQUEST_START_RE = re.compile(
+    r"^(?:how|what|when|why|which|can|could|should|would|show|tell|list|"
+    r"delete|update|set|add|remove)\b",
+    re.IGNORECASE,
+)
+
+_STATEMENT_NEW_REQUEST_START_RE = re.compile(
+    r"^i\s+(?:spent|paid|saved|want|bought|received|earned)\b",
+    re.IGNORECASE,
+)
+
+_BARE_NUMBER_RE = re.compile(r"^[₹$+-]?\s*\d[\d,]*(?:\.\d+)?(?:\s*/-)?$")
+
+
+def classify_pending_reply(
+    workflow: PendingWorkflow,
+    reply: str,
+) -> Literal["answer", "new_request", "reask"]:
+    """Classify a reply to an active pending workflow as answer, new_request, or reask."""
+    cleaned = reply.strip()
+
+    if workflow.kind in _DROPPABLE_AMOUNT_WORKFLOW_KINDS:
+        if (
+            "?" in cleaned
+            or _AMOUNT_NEW_REQUEST_START_RE.match(cleaned)
+            or _STATEMENT_NEW_REQUEST_START_RE.match(cleaned)
+        ):
+            return "new_request"
+        if parse_money_amount(cleaned) is not None:
+            return "answer"
+        return "reask"
+
+    if workflow.kind == "transaction_description":
+        if not cleaned:
+            return "reask"
+        if (
+            "?" in cleaned
+            or _DESCRIPTION_NEW_REQUEST_START_RE.match(cleaned)
+            or _STATEMENT_NEW_REQUEST_START_RE.match(cleaned)
+            or is_price_or_bare_amount_message(cleaned)
+            or _BARE_NUMBER_RE.match(cleaned)
+        ):
+            return "new_request"
+        return "answer"
+
+    return "answer"
+
+
+def _format_unsaved_transaction_item(item: dict[str, Any]) -> str:
+    amount_text = format_amount(item.get("amount", 0))
+    description = (item.get("description") or "").strip()
+    if description:
+        return f"{amount_text} {description}"
+    tx_type = (item.get("type") or "transaction").strip()
+    return f"{amount_text} {tx_type}"
+
+
+def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
+    """Build a short notice describing the pending workflow that was dropped."""
+    if workflow.kind == "transaction_description":
+        unsaved_items: list[dict[str, Any]] = []
+        current_tx = workflow.slots.get("transaction")
+        if isinstance(current_tx, dict):
+            unsaved_items.append(current_tx)
+        for item in workflow.slots.get("remaining_transactions") or []:
+            if isinstance(item, dict):
+                unsaved_items.append(item)
+        for item in workflow.slots.get("pending_duplicates") or []:
+            if isinstance(item, dict):
+                unsaved_items.append(item)
+        unsaved_text = ", ".join(
+            _format_unsaved_transaction_item(item) for item in unsaved_items
+        )
+        if unsaved_text:
+            return (
+                f"I dropped the earlier question. Not saved: {unsaved_text}. "
+                "Already saved items stay."
+            )
+        return "I dropped the earlier question. Already saved items stay."
+
+    if workflow.kind == "affordability_amount":
+        item = workflow.slots.get("item")
+        if item:
+            return f"I dropped the earlier affordability question for {item}."
+        return "I dropped the earlier affordability question."
+
+    if workflow.kind == "what_if_amount":
+        return "I dropped the earlier what-if question."
+
+    if workflow.kind == "budget_amount":
+        category = workflow.slots.get("category")
+        if category:
+            return f"I dropped the earlier {category} budget question."
+        return "I dropped the earlier budget question."
+
+    if workflow.kind == "goal_target":
+        goal_name = (workflow.slots.get("goal") or {}).get("name")
+        if goal_name:
+            return f"I dropped the earlier goal target question for {goal_name}."
+        return "I dropped the earlier goal target question."
+
+    return "I dropped the earlier question."
+
+
 def handle_pending_workflow(
     workflow: PendingWorkflow,
     reply: str,
@@ -1442,12 +1558,29 @@ def chat(request: ChatRequest):
     active_workflow = pending_workflows.get(conversation_id)
 
     if active_workflow is not None:
+        if (
+            not is_cancel_message(request.message)
+            and classify_pending_reply(active_workflow, request.message) == "new_request"
+        ):
+            pending_workflows.clear(conversation_id)
+            notice = build_dropped_workflow_notice(active_workflow)
+            result = _run_normal_chat(request, conversation_id)
+            if result.get("response"):
+                result["response"] = f"{notice} {result['response']}"
+            else:
+                result["response"] = notice
+            return result
+
         return handle_pending_workflow(
             active_workflow,
             request.message,
             conversation_id,
         )
 
+    return _run_normal_chat(request, conversation_id)
+
+
+def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, Any]:
     if is_cancel_message(request.message):
         return {
             "response": "There is no active request to cancel. How can I help you?",
