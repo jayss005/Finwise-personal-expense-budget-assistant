@@ -464,7 +464,13 @@ class PendingWorkflowDropTests(unittest.TestCase):
                 "/chat",
                 json={"message": "Create Laptop goal for 60000", "conversation_id": conv_goal},
             )
-        self.assertEqual(r1.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(r1.json().get("pending_workflow"), "goal_name_choice")
+        r1_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_goal},
+        )
+        self.assertEqual(r1_choice.status_code, 200)
+        self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
         with patch.object(
             main,

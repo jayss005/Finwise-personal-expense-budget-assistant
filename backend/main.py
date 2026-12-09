@@ -7,7 +7,9 @@ from pydantic import (
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 import json
+import logging
 import time
+import traceback
 import re
 import string
 import math
@@ -45,6 +47,8 @@ from database.operations import (
     reset_all_data,
     update_goal_progress,
     find_goal_by_name,
+    find_goals_for_contribution,
+    get_goal_by_id,
     update_transaction,
     delete_transaction,
     get_transaction_by_id,
@@ -76,6 +80,38 @@ app.add_middleware(
 )   
 init_db()
 llm = get_llm()
+
+_LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "INFO").upper()
+_LOG_LEVEL = getattr(logging, _LOG_LEVEL_NAME, logging.INFO)
+logger = logging.getLogger("finwise")
+logger.setLevel(_LOG_LEVEL)
+if not logger.handlers:
+    _log_handler = logging.StreamHandler()
+    _log_handler.setLevel(_LOG_LEVEL)
+    _log_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    logger.addHandler(_log_handler)
+
+
+def _log_step_failure(step: str, exc: BaseException, started_at: float) -> None:
+    elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+    tb = traceback.extract_tb(exc.__traceback__)
+    if tb:
+        last_frame = tb[-1]
+        file_name = os.path.basename(last_frame.filename)
+        line_no = last_frame.lineno
+    else:
+        file_name = "unknown"
+        line_no = 0
+    logger.warning(
+        "step=%s error=%s elapsed_ms=%.1f location=%s:%d",
+        step,
+        type(exc).__name__,
+        elapsed_ms,
+        file_name,
+        line_no,
+    )
 
 # Pending workflows are scoped to one browser conversation rather than shared
 # by every visitor to the API. They are intentionally short lived and are never
@@ -467,9 +503,11 @@ def execute_affordability_or_what_if(
             "conversation_id": conversation_id,
         }
 
+    advisor_started_at = time.perf_counter()
     try:
         response = advise(user_message, plan)
-    except Exception:
+    except Exception as exc:
+        _log_step_failure("advisor", exc, advisor_started_at)
         response = (
             affordability_fallback_response(plan)
             if question_type == "affordability"
@@ -531,11 +569,74 @@ def duplicate_goal_message(existing: dict[str, Any]) -> str:
     )
 
 
+def duplicate_goal_choice_message(existing: dict[str, Any]) -> str:
+    current_amount = existing.get("current") or 0
+    target_amount = existing.get("target") or 0
+    return (
+        f"You already have a goal '{existing['name']}' "
+        f"({format_amount(current_amount)} of {format_amount(target_amount)}). "
+        "Reply 1 to add money to it, 2 to use a different name, or cancel."
+    )
+
+
+def contribute_to_goal(
+    existing_goal: dict[str, Any],
+    amount: float,
+    conversation_id: str,
+) -> dict[str, Any]:
+    """Add a contribution to an existing goal and format the chat reply."""
+    if amount <= 0:
+        return {
+            "response": "Contribution amount must be greater than zero.",
+            "conversation_id": conversation_id,
+        }
+
+    updated_goal = update_goal_progress(
+        existing_goal["id"],
+        amount,
+    )
+    if not updated_goal:
+        return {
+            "response": (
+                f"I couldn't find a goal named "
+                f"'{existing_goal['name']}'. Please create the goal first."
+            ),
+            "conversation_id": conversation_id,
+        }
+
+    new_current = updated_goal["current"]
+    target = updated_goal["target"]
+
+    if target is not None and new_current > target:
+        over_by = new_current - target
+        return {
+            "response": (
+                f"₹{amount:,.0f} added to your "
+                f"{updated_goal['name']} goal. "
+                f"You have now saved ₹{new_current:,.0f} "
+                f"out of ₹{target:,.0f} — your goal is now over target by ₹{over_by:,.0f}."
+            ),
+            "conversation_id": conversation_id,
+        }
+
+    return {
+        "response": (
+            f"₹{amount:,.0f} added to your "
+            f"{updated_goal['name']} goal. "
+            f"You have now saved ₹{new_current:,.0f} "
+            f"out of ₹{target:,.0f}."
+        ),
+        "conversation_id": conversation_id,
+    }
+
+
 def save_goal_or_prompt_name(
     goal: dict[str, Any],
     original_message: str,
     month: str | None,
     conversation_id: str,
+    *,
+    show_choice_menu: bool = True,
 ) -> dict[str, Any]:
     cleaned_name = " ".join((goal.get("name") or "").strip().split())
     pending_goal = {
@@ -572,6 +673,28 @@ def save_goal_or_prompt_name(
         pending_goal["deadline"],
     )
     if not result["created"]:
+        existing = result["existing"]
+        if show_choice_menu:
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="goal_name_choice",
+                    original_message=original_message,
+                    month=month,
+                    slots={
+                        "existing_goal_id": existing["id"],
+                        "existing_goal_name": existing["name"],
+                        "goal": pending_goal,
+                    },
+                    missing_fields=["choice"],
+                ),
+            )
+            return {
+                "response": duplicate_goal_choice_message(existing),
+                "pending_workflow": "goal_name_choice",
+                "conversation_id": conversation_id,
+            }
+
         pending_workflows.save(
             conversation_id,
             PendingWorkflow(
@@ -583,7 +706,7 @@ def save_goal_or_prompt_name(
             ),
         )
         return {
-            "response": duplicate_goal_message(result["existing"]),
+            "response": duplicate_goal_message(existing),
             "pending_workflow": "goal_name",
             "conversation_id": conversation_id,
         }
@@ -600,6 +723,7 @@ _DROPPABLE_AMOUNT_WORKFLOW_KINDS = frozenset({
     "what_if_amount",
     "budget_amount",
     "goal_target",
+    "goal_contribution_amount",
 })
 
 _AMOUNT_NEW_REQUEST_START_RE = re.compile(
@@ -708,6 +832,12 @@ def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
             return f"I dropped the earlier goal target question for {goal_name}."
         return "I dropped the earlier goal target question."
 
+    if workflow.kind == "goal_contribution_amount":
+        goal_name = workflow.slots.get("existing_goal_name")
+        if goal_name:
+            return f"I dropped the earlier contribution question for {goal_name}."
+        return "I dropped the earlier goal contribution question."
+
     return "I dropped the earlier question."
 
 
@@ -730,6 +860,8 @@ def handle_pending_workflow(
                 msg = "Okay, I did not record that transaction."
         elif workflow.kind == "delete_confirmation":
             msg = "Okay, I did not delete that transaction."
+        elif workflow.kind == "goal_name_choice":
+            msg = "Okay, I did not create or change any goal."
         else:
             msg = "Okay, I cancelled that request."
         return {
@@ -907,6 +1039,110 @@ def handle_pending_workflow(
             conversation_id,
         )
 
+    if workflow.kind == "goal_name_choice":
+        existing_goal_id = workflow.slots.get("existing_goal_id")
+        existing_goal_name = workflow.slots.get("existing_goal_name") or (
+            (workflow.slots.get("goal") or {}).get("name") or "this goal"
+        )
+        normalized_choice = cleaned_reply.rstrip(string.punctuation).strip().lower()
+        if normalized_choice == "no":
+            pending_workflows.clear(conversation_id)
+            return {
+                "response": "Okay, I did not create or change any goal.",
+                "conversation_id": conversation_id,
+            }
+        if normalized_choice == "1":
+            existing_goal = (
+                get_goal_by_id(existing_goal_id)
+                if existing_goal_id is not None
+                else None
+            )
+            if not existing_goal:
+                pending_workflows.clear(conversation_id)
+                return {
+                    "response": (
+                        f"I couldn't find the '{existing_goal_name}' goal anymore. "
+                        "No new goal was created."
+                    ),
+                    "conversation_id": conversation_id,
+                }
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="goal_contribution_amount",
+                    original_message=workflow.original_message,
+                    month=workflow.month,
+                    slots={
+                        "existing_goal_id": existing_goal["id"],
+                        "existing_goal_name": existing_goal["name"],
+                    },
+                    missing_fields=["amount"],
+                ),
+            )
+            return {
+                "response": (
+                    f"How much do you want to add to '{existing_goal['name']}'? "
+                    "No new goal will be created."
+                ),
+                "pending_workflow": "goal_contribution_amount",
+                "conversation_id": conversation_id,
+            }
+        if normalized_choice == "2":
+            pending_goal = dict(workflow.slots["goal"])
+            pending_workflows.save(
+                conversation_id,
+                PendingWorkflow(
+                    kind="goal_name",
+                    original_message=workflow.original_message,
+                    month=workflow.month,
+                    slots={"goal": pending_goal},
+                    missing_fields=["name"],
+                ),
+            )
+            return {
+                "response": "What should the new goal be called? Reply with a short name, or 'cancel'.",
+                "pending_workflow": "goal_name",
+                "conversation_id": conversation_id,
+            }
+        return {
+            "response": (
+                f"Reply 1 to add money to '{existing_goal_name}', "
+                "2 to use a different name, or cancel."
+            ),
+            "pending_workflow": "goal_name_choice",
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind == "goal_contribution_amount":
+        existing_goal_id = workflow.slots.get("existing_goal_id")
+        existing_goal_name = workflow.slots.get("existing_goal_name") or "this goal"
+        amount = parse_money_amount(cleaned_reply)
+        if amount is None:
+            return {
+                "response": (
+                    f"Please provide a valid positive amount to add to '{existing_goal_name}', "
+                    "or say 'cancel' to start over."
+                ),
+                "pending_workflow": workflow.kind,
+                "conversation_id": conversation_id,
+            }
+        existing_goal = (
+            get_goal_by_id(existing_goal_id)
+            if existing_goal_id is not None
+            else None
+        )
+        if not existing_goal:
+            pending_workflows.clear(conversation_id)
+            return {
+                "response": (
+                    f"I couldn't find the '{existing_goal_name}' goal anymore. "
+                    "No new goal was created."
+                ),
+                "conversation_id": conversation_id,
+            }
+        pending_workflows.clear(conversation_id)
+        return contribute_to_goal(existing_goal, amount, conversation_id)
+
     if workflow.kind == "goal_name":
         if cleaned_reply.rstrip(".!").strip().lower() == "no":
             pending_workflows.clear(conversation_id)
@@ -1009,6 +1245,7 @@ def handle_pending_workflow(
                 workflow.original_message,
                 workflow.month,
                 conversation_id,
+                show_choice_menu=False,
             )
         if normalized == "no":
             pending_workflows.clear(conversation_id)
@@ -1087,9 +1324,11 @@ def handle_plan_response(message, plan, conversation_id=None):
             payload["conversation_id"] = conversation_id
         return payload
 
+    advisor_started_at = time.perf_counter()
     try:
         response = advise(message, plan)
-    except Exception:
+    except Exception as exc:
+        _log_step_failure("advisor", exc, advisor_started_at)
         response = (
             "Your financial figures have been calculated, but I couldn't "
             "generate an explanation right now. Please try again shortly."
@@ -1244,12 +1483,14 @@ def quick_analysis_insights(payload: dict):
         "the uploaded statement and has not been imported."
     )
 
+    advisor_started_at = time.perf_counter()
     try:
         return {
             "insights": advise(prompt, report),
             "source": "advisor"
         }
-    except Exception:
+    except Exception as exc:
+        _log_step_failure("quick_analysis_insights_advisor", exc, advisor_started_at)
         return {
             "insights": build_fallback_insights(report),
             "source": "local_fallback"
@@ -1471,13 +1712,15 @@ def quick_analysis_question(payload: dict):
         plan.update(goal_plan)
         plan["analysis_scope"] = "uploaded statement only; these transactions are not imported"
 
+        goal_advisor_started_at = time.perf_counter()
         try:
             response = advise(
                 f"{question}\n\nCreate a practical feasibility plan using the calculated statement goal data.",
                 plan
             )
             source = "advisor"
-        except Exception:
+        except Exception as exc:
+            _log_step_failure("quick_analysis_goal_advisor", exc, goal_advisor_started_at)
             response = statement_goal_fallback(goal_plan)
             source = "local_fallback"
 
@@ -1495,13 +1738,15 @@ def quick_analysis_question(payload: dict):
         plan.update(purchase_plan)
         plan["analysis_scope"] = "uploaded statement only; these transactions are not imported"
 
+        purchase_advisor_started_at = time.perf_counter()
         try:
             response = advise(
                 f"{question}\n\nCreate a practical purchase-feasibility answer using the calculated statement data.",
                 plan
             )
             source = "advisor"
-        except Exception:
+        except Exception as exc:
+            _log_step_failure("quick_analysis_purchase_advisor", exc, purchase_advisor_started_at)
             response = statement_purchase_fallback(purchase_plan)
             source = "local_fallback"
 
@@ -1514,11 +1759,13 @@ def quick_analysis_question(payload: dict):
     intent = "analyze"
     amount = None
 
+    qa_analyzer_started_at = time.perf_counter()
     try:
         analysis = parse_agent_json(run_analyzer(question, llm))
         intent = analysis.get("intent", intent)
         amount = analysis.get("amount")
-    except Exception:
+    except Exception as exc:
+        _log_step_failure("quick_analysis_analyzer", exc, qa_analyzer_started_at)
         lower_question = question.lower()
         if "afford" in lower_question:
             intent = "affordability"
@@ -1542,13 +1789,15 @@ def quick_analysis_question(payload: dict):
             "affordable": report["available_balance"] >= amount,
         })
 
+    qa_advisor_started_at = time.perf_counter()
     try:
         response = advise(
             f"{question}\n\nAnswer only from this uploaded statement. It has not been imported.",
             plan
         )
         source = "advisor"
-    except Exception:
+    except Exception as exc:
+        _log_step_failure("quick_analysis_advisor", exc, qa_advisor_started_at)
         response = statement_question_fallback(intent, amount, report)
         source = "local_fallback"
 
@@ -1677,13 +1926,16 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
 
     request_started_at = time.perf_counter()
 
+    step = "analyzer"
     try:
         result = run_analyzer(
             request.message,
             llm
         )
+        step = "payload_validation"
         data = validate_analyzer_payload(parse_agent_json(result))
-    except Exception:
+    except Exception as exc:
+        _log_step_failure(step, exc, request_started_at)
         return {
             "response": (
                 "I couldn't safely understand that request right now. "
@@ -1692,11 +1944,6 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
             "conversation_id": conversation_id
         }
 
-    print(
-        f"Analyzer finished in {time.perf_counter() - request_started_at:.2f}s",
-        flush=True
-    )
-
     intent = data.get("intent")
     if intent in {"question", "analyze"} and re.search(
         r"\b(?:can|could|would|if)\s+i\s+afford\b|\bam\s+i\s+able\s+to\s+afford\b|\baffordability\b",
@@ -1704,6 +1951,22 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
         re.IGNORECASE,
     ):
         intent = "affordability"
+
+    response = _dispatch_chat_intent(request, data, intent, conversation_id)
+    logger.info(
+        "intent=%s elapsed_ms=%.1f",
+        intent,
+        (time.perf_counter() - request_started_at) * 1000.0,
+    )
+    return response
+
+
+def _dispatch_chat_intent(
+    request: ChatRequest,
+    data: dict[str, Any],
+    intent: str | None,
+    conversation_id: str,
+) -> dict[str, Any]:
 
     # TRANSACTION
     if intent == "add_transaction":
@@ -1891,62 +2154,38 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
                 "conversation_id": conversation_id,
             }
 
-        existing_goal = find_goal_by_name(goal["name"])
+        matches = find_goals_for_contribution(goal["name"])
 
-        if not existing_goal:
+        if len(matches) > 1:
+            names = ", ".join(g["name"] for g in matches)
             return {
                 "response": (
-                    f"I couldn't find a goal named "
-                    f"'{goal['name']}'. Please create the goal first."
+                    f"I found several goals matching '{goal['name']}': {names}. "
+                    "Please repeat your message with the full goal name."
                 ),
                 "conversation_id": conversation_id,
             }
+
+        if not matches:
+            all_goals = get_goals()
+            if not all_goals:
+                return {
+                    "response": "You don't have any goals yet.",
+                    "conversation_id": conversation_id,
+                }
+            names = ", ".join(g["name"] for g in all_goals)
+            return {
+                "response": (
+                    f"I couldn't find a goal matching '{goal['name']}'. "
+                    f"Your goals: {names}."
+                ),
+                "conversation_id": conversation_id,
+            }
+
+        existing_goal = matches[0]
 
         amount = goal["current"]
-
-        if amount <= 0:
-            return {
-                "response": "Contribution amount must be greater than zero.",
-                "conversation_id": conversation_id,
-            }
-
-        updated_goal = update_goal_progress(
-            existing_goal["id"],
-            amount
-        )
-        if not updated_goal:
-            return {
-                "response": (
-                    f"I couldn't find a goal named "
-                    f"'{goal['name']}'. Please create the goal first."
-                ),
-                "conversation_id": conversation_id,
-            }
-
-        new_current = updated_goal["current"]
-        target = updated_goal["target"]
-
-        if target is not None and new_current > target:
-            over_by = new_current - target
-            return {
-                "response": (
-                    f"₹{amount:,.0f} added to your "
-                    f"{updated_goal['name']} goal. "
-                    f"You have now saved ₹{new_current:,.0f} "
-                    f"out of ₹{target:,.0f} — your goal is now over target by ₹{over_by:,.0f}."
-                ),
-                "conversation_id": conversation_id,
-            }
-
-        return {
-            "response": (
-                f"₹{amount:,.0f} added to your "
-                f"{updated_goal['name']} goal. "
-                f"You have now saved ₹{new_current:,.0f} "
-                f"out of ₹{target:,.0f}."
-            ),
-            "conversation_id": conversation_id,
-        }
+        return contribute_to_goal(existing_goal, amount, conversation_id)
 
     # DELETE
     if intent == "delete":
@@ -2137,22 +2376,12 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
             requested_context=requested_context,
         )
 
-    print("Starting financial calculations", flush=True)
     plan = calculate_plan("analyze", month=request.month)
-    print(
-        f"Financial calculations finished in "
-        f"{time.perf_counter() - request_started_at:.2f}s",
-        flush=True
-    )
 
     response = handle_plan_response(
         request.message,
         plan,
         conversation_id=conversation_id,
-    )
-    print(
-        f"Advisor finished in {time.perf_counter() - request_started_at:.2f}s",
-        flush=True
     )
 
     return response

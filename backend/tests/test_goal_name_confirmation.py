@@ -78,7 +78,13 @@ class GoalNameConfirmationTests(unittest.TestCase):
                 json={"message": f"add goal {existing_name} {new_target}", "conversation_id": conv_id},
             )
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(res.json().get("pending_workflow"), "goal_name_choice")
+        choice_res = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_id},
+        )
+        self.assertEqual(choice_res.status_code, 200)
+        self.assertEqual(choice_res.json().get("pending_workflow"), "goal_name")
 
     def test_filler_words_rejected_with_capitals_and_trailing_punctuation(self) -> None:
         conv_id = "conv-filler"

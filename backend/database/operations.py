@@ -1,5 +1,6 @@
 from .db import get_db
 from datetime import date
+import re
 
 def add_transactions(transactions):
     db = get_db()
@@ -431,6 +432,86 @@ def find_goal_by_name(name, db=None):
             }
 
     return None
+
+
+_CONTRIBUTION_STOP_WORDS = frozenset({"my", "the", "a", "an", "goal"})
+
+
+def _extract_goal_words(text):
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def find_goals_for_contribution(query, db=None):
+    """Find goals matching a contribution query: exact normalized match first, else whole-word match."""
+    target_norm = normalize_goal_name(query)
+    if not target_norm:
+        return []
+
+    own_db = db is None
+    if own_db:
+        db = get_db()
+
+    try:
+        rows = db.execute("""
+            SELECT id, name, target, current, deadline
+            FROM goals
+            ORDER BY id ASC
+        """).fetchall()
+    finally:
+        if own_db:
+            db.close()
+
+    goals = [
+        {
+            "id": row[0],
+            "name": row[1],
+            "target": row[2],
+            "current": row[3],
+            "deadline": row[4],
+        }
+        for row in rows
+    ]
+
+    exact_matches = [g for g in goals if normalize_goal_name(g["name"]) == target_norm]
+    if exact_matches:
+        return exact_matches
+
+    query_words = [
+        word for word in _extract_goal_words(query)
+        if word not in _CONTRIBUTION_STOP_WORDS
+    ]
+    if not query_words:
+        return []
+
+    return [
+        g for g in goals
+        if all(word in set(_extract_goal_words(g["name"])) for word in query_words)
+    ]
+
+
+def get_goal_by_id(goal_id):
+    db = get_db()
+    try:
+        row = db.execute(
+            """
+            SELECT id, name, target, current, deadline
+            FROM goals
+            WHERE id = ?
+            """,
+            (goal_id,),
+        ).fetchone()
+    finally:
+        db.close()
+
+    if not row:
+        return None
+    return {
+        "id": row[0],
+        "name": row[1],
+        "target": row[2],
+        "current": row[3],
+        "deadline": row[4],
+    }
 
 
 def get_goals():

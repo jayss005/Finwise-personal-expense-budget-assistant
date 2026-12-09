@@ -92,7 +92,7 @@ class DuplicateGoalsTests(unittest.TestCase):
 
         self.assertEqual(r1.status_code, 200)
         b1 = r1.json()
-        self.assertEqual(b1.get("pending_workflow"), "goal_name")
+        self.assertEqual(b1.get("pending_workflow"), "goal_name_choice")
         self.assertIn("my bike", b1["response"])
         self.assertIn("₹1,000", b1["response"])
         self.assertIn("₹5,000", b1["response"])
@@ -100,6 +100,14 @@ class DuplicateGoalsTests(unittest.TestCase):
             self._raw_goal_rows(),
             [(1, "my bike", 5000.0, 1000.0, "2026-12-31")],
         )
+
+        with patch.object(main, "run_analyzer", side_effect=AssertionError("analyzer must not run")):
+            r1_choice = self.client.post(
+                "/chat",
+                json={"message": "2", "conversation_id": conv_id},
+            )
+        self.assertEqual(r1_choice.status_code, 200)
+        self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
         with patch.object(main, "run_analyzer", side_effect=AssertionError("analyzer must not run")):
             r2 = self.client.post(
@@ -145,7 +153,12 @@ class DuplicateGoalsTests(unittest.TestCase):
                 "/chat",
                 json={"message": "add goal BIKE 9000", "conversation_id": conv_id},
             )
-        self.assertEqual(r1.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(r1.json().get("pending_workflow"), "goal_name_choice")
+        r1_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_id},
+        )
+        self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
         # Rename to another existing duplicate ("  CAR  ")
         r2 = self.client.post(
@@ -256,7 +269,12 @@ class DuplicateGoalsTests(unittest.TestCase):
                     json={"message": "add goal bike 7000", "conversation_id": conv_id},
                 )
             self.assertEqual(r1.status_code, 200)
-            self.assertEqual(r1.json().get("pending_workflow"), "goal_name")
+            self.assertEqual(r1.json().get("pending_workflow"), "goal_name_choice")
+            r1_choice = self.client.post(
+                "/chat",
+                json={"message": "2", "conversation_id": conv_id},
+            )
+            self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
             r2 = self.client.post(
                 "/chat",
@@ -286,14 +304,14 @@ class DuplicateGoalsTests(unittest.TestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r1.json().get("pending_workflow"), "goal_target")
 
-        # Provide target -> should detect duplicate and transition to goal_name
+        # Provide target -> should detect duplicate and transition to goal_name_choice
         r2 = self.client.post(
             "/chat",
             json={"message": "8000", "conversation_id": conv_id},
         )
         self.assertEqual(r2.status_code, 200)
         b2 = r2.json()
-        self.assertEqual(b2.get("pending_workflow"), "goal_name")
+        self.assertEqual(b2.get("pending_workflow"), "goal_name_choice")
         self.assertIn("bike", b2["response"])
         self.assertIn("₹1,000", b2["response"])
         self.assertIn("₹5,000", b2["response"])
@@ -301,6 +319,13 @@ class DuplicateGoalsTests(unittest.TestCase):
             self._raw_goal_rows(),
             [(1, "bike", 5000.0, 1000.0, None)],
         )
+
+        r2_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_id},
+        )
+        self.assertEqual(r2_choice.status_code, 200)
+        self.assertEqual(r2_choice.json().get("pending_workflow"), "goal_name")
 
         # Provide new name -> enters confirmation, then "yes" saves with target from step 2
         r3 = self.client.post(
@@ -395,7 +420,12 @@ class DuplicateGoalsTests(unittest.TestCase):
                 json={"message": "I want to save 2000 for a bike", "conversation_id": conv_id},
             )
         self.assertEqual(r1.status_code, 200)
-        self.assertEqual(r1.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(r1.json().get("pending_workflow"), "goal_name_choice")
+        r1_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_id},
+        )
+        self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
         r2 = self.client.post(
             "/chat",
@@ -431,7 +461,12 @@ class DuplicateGoalsTests(unittest.TestCase):
                 json={"message": "I want to save 2000 for a bike", "conversation_id": conv_id},
             )
         self.assertEqual(r1.status_code, 200)
-        self.assertEqual(r1.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(r1.json().get("pending_workflow"), "goal_name_choice")
+        r1_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_id},
+        )
+        self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
         expected_reask = (
             "That doesn't look like a goal name. "
@@ -500,7 +535,12 @@ class DuplicateGoalsTests(unittest.TestCase):
                 "/chat",
                 json={"message": "add goal bike 40000", "conversation_id": conv_trip},
             )
-        self.assertEqual(r1.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(r1.json().get("pending_workflow"), "goal_name_choice")
+        r1_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_trip},
+        )
+        self.assertEqual(r1_choice.json().get("pending_workflow"), "goal_name")
 
         r2 = self.client.post(
             "/chat",
@@ -530,7 +570,12 @@ class DuplicateGoalsTests(unittest.TestCase):
                 "/chat",
                 json={"message": "add goal bike 40000", "conversation_id": conv_cancel},
             )
-        self.assertEqual(c1.json().get("pending_workflow"), "goal_name")
+        self.assertEqual(c1.json().get("pending_workflow"), "goal_name_choice")
+        c1_choice = self.client.post(
+            "/chat",
+            json={"message": "2", "conversation_id": conv_cancel},
+        )
+        self.assertEqual(c1_choice.json().get("pending_workflow"), "goal_name")
 
         c2 = self.client.post(
             "/chat",
