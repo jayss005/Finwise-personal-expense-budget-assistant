@@ -19,7 +19,12 @@ import os
 from typing import Any
 from uuid import uuid4
 
-from csv_importer import import_csv, preview_csv, inspect_csv, is_duplicate
+from csv_importer import import_csv, preview_csv, inspect_csv, is_duplicate, normalize_date
+from date_utils import (
+    today_ist,
+    validate_chat_transaction_date,
+    validate_goal_deadline,
+)
 from money_parser import (
     extract_purchase_item,
     extract_requested_context,
@@ -185,6 +190,7 @@ class TransactionUpdatePayload(BaseModel):
     amount: float | None = None
     category: str | None = Field(default=None, min_length=1, max_length=100)
     frequency: Literal["one_time", "recurring", "variable_recurring", "emi"] | None = None
+    date: str | None = None
     type: str | None = None
     goal_id: int | None = None
 
@@ -309,7 +315,7 @@ def prepare_transaction(transaction: dict[str, Any]) -> dict[str, Any]:
     if not transaction.get("category"):
         transaction["category"] = default_transaction_category(transaction.get("type"))
     if not transaction.get("date"):
-        transaction["date"] = str(date.today())
+        transaction["date"] = str(today_ist())
     return transaction
 
 
@@ -328,6 +334,17 @@ def _transaction_duplicate_key(
         desc,
         float(transaction.get("amount") or 0),
         str(transaction.get("type") or ""),
+    )
+
+
+def invalid_date_question(transaction: dict[str, Any]) -> str:
+    desc = (transaction.get("description") or "").strip() or (transaction.get("type") or "transaction")
+    amount_text = format_amount(transaction.get("amount", 0))
+    bad_date = transaction.get("date")
+    return (
+        f"The date '{bad_date}' for {desc} ({amount_text}) is not valid "
+        "(must be a real date up to today and within 365 days). "
+        "Please reply with YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, 'today', 'yesterday', or 'cancel'."
     )
 
 
@@ -352,7 +369,9 @@ def _advance_transaction_workflow(
     has_saved: bool,
     prefix_text: str = "",
     transactions_added: int | None = None,
+    pending_invalid_dates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    remaining_invalid_dates = list(pending_invalid_dates or [])
     if pending_duplicates:
         pending_workflows.save(
             conversation_id,
@@ -364,6 +383,7 @@ def _advance_transaction_workflow(
                     "transaction": pending_duplicates[0],
                     "remaining_transactions": remaining_descriptions,
                     "pending_duplicates": pending_duplicates[1:],
+                    "pending_invalid_dates": remaining_invalid_dates,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["confirmation"],
@@ -389,6 +409,7 @@ def _advance_transaction_workflow(
                     "transaction": remaining_descriptions[0],
                     "remaining_transactions": remaining_descriptions[1:],
                     "pending_duplicates": pending_duplicates,
+                    "pending_invalid_dates": remaining_invalid_dates,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["description"],
@@ -398,6 +419,32 @@ def _advance_transaction_workflow(
             "response": f"{prefix_text}{missing_description_question(remaining_descriptions[0])}",
             "awaiting_transaction_description": True,
             "pending_workflow": "transaction_description",
+            "conversation_id": conversation_id,
+        }
+        if transactions_added:
+            payload["transactions_added"] = transactions_added
+        return payload
+
+    if remaining_invalid_dates:
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="transaction_date",
+                original_message=original_message,
+                month=month,
+                slots={
+                    "transaction": remaining_invalid_dates[0],
+                    "remaining_transactions": remaining_descriptions,
+                    "pending_duplicates": pending_duplicates,
+                    "pending_invalid_dates": remaining_invalid_dates[1:],
+                    "has_saved_transactions": has_saved,
+                },
+                missing_fields=["date"],
+            ),
+        )
+        payload = {
+            "response": f"{prefix_text}{invalid_date_question(remaining_invalid_dates[0])}",
+            "pending_workflow": "transaction_date",
             "conversation_id": conversation_id,
         }
         if transactions_added:
@@ -639,11 +686,19 @@ def save_goal_or_prompt_name(
     show_choice_menu: bool = True,
 ) -> dict[str, Any]:
     cleaned_name = " ".join((goal.get("name") or "").strip().split())
+    normalized_deadline, deadline_error = validate_goal_deadline(goal.get("deadline"))
+    if deadline_error:
+        pending_workflows.clear(conversation_id)
+        return {
+            "response": deadline_error,
+            "conversation_id": conversation_id,
+        }
+
     pending_goal = {
         "name": cleaned_name,
         "target": goal.get("target"),
         "current": goal.get("current") or 0,
-        "deadline": goal.get("deadline"),
+        "deadline": normalized_deadline,
     }
 
     if len(cleaned_name) > 100:
@@ -763,6 +818,17 @@ def classify_pending_reply(
             return "answer"
         return "reask"
 
+    if workflow.kind == "transaction_date":
+        if not cleaned:
+            return "reask"
+        if (
+            "?" in cleaned
+            or _DESCRIPTION_NEW_REQUEST_START_RE.match(cleaned)
+            or _STATEMENT_NEW_REQUEST_START_RE.match(cleaned)
+        ):
+            return "new_request"
+        return "answer"
+
     if workflow.kind == "transaction_description":
         if not cleaned:
             return "reask"
@@ -790,7 +856,7 @@ def _format_unsaved_transaction_item(item: dict[str, Any]) -> str:
 
 def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
     """Build a short notice describing the pending workflow that was dropped."""
-    if workflow.kind == "transaction_description":
+    if workflow.kind in {"transaction_date", "transaction_description", "transaction_duplicate"}:
         unsaved_items: list[dict[str, Any]] = []
         current_tx = workflow.slots.get("transaction")
         if isinstance(current_tx, dict):
@@ -799,6 +865,9 @@ def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
             if isinstance(item, dict):
                 unsaved_items.append(item)
         for item in workflow.slots.get("pending_duplicates") or []:
+            if isinstance(item, dict):
+                unsaved_items.append(item)
+        for item in workflow.slots.get("pending_invalid_dates") or []:
             if isinstance(item, dict):
                 unsaved_items.append(item)
         unsaved_text = ", ".join(
@@ -850,7 +919,7 @@ def handle_pending_workflow(
 
     if is_cancel_message(cleaned_reply):
         pending_workflows.clear(conversation_id)
-        if workflow.kind in {"transaction_description", "transaction_duplicate"}:
+        if workflow.kind in {"transaction_date", "transaction_description", "transaction_duplicate"}:
             if workflow.slots.get("has_saved_transactions"):
                 msg = (
                     "Okay, I dropped the remaining unsaved items. "
@@ -869,10 +938,64 @@ def handle_pending_workflow(
             "conversation_id": conversation_id,
         }
 
+    if workflow.kind == "transaction_date":
+        transaction = dict(workflow.slots["transaction"])
+        remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
+        pending_dups = list(workflow.slots.get("pending_duplicates") or [])
+        remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
+        has_saved = bool(workflow.slots.get("has_saved_transactions"))
+
+        normalized_date, date_error = validate_chat_transaction_date(cleaned_reply)
+        if date_error:
+            return {
+                "response": date_error,
+                "pending_workflow": "transaction_date",
+                "conversation_id": conversation_id,
+            }
+
+        transaction["date"] = normalized_date
+        if transaction_needs_description(transaction):
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                [transaction, *remaining_desc],
+                pending_dups,
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+            )
+
+        prepare_transaction(transaction)
+        existing_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
+        if _transaction_duplicate_key(transaction) in existing_keys:
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining_desc,
+                [transaction, *pending_dups],
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+            )
+
+        add_transaction(transaction)
+        return _advance_transaction_workflow(
+            conversation_id,
+            workflow.original_message,
+            workflow.month,
+            remaining_desc,
+            pending_dups,
+            has_saved=True,
+            prefix_text=f"{transaction_response(transaction)} ",
+            transactions_added=1,
+            pending_invalid_dates=remaining_invalid_dates,
+        )
+
     if workflow.kind == "transaction_duplicate":
         transaction = dict(workflow.slots["transaction"])
         remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
+        remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
         normalized = cleaned_reply.rstrip(".!").strip().lower()
 
@@ -887,6 +1010,7 @@ def handle_pending_workflow(
                 has_saved=True,
                 prefix_text=f"{transaction_response(transaction)} ",
                 transactions_added=1,
+                pending_invalid_dates=remaining_invalid_dates,
             )
 
         if normalized == "no":
@@ -898,6 +1022,7 @@ def handle_pending_workflow(
                 pending_dups,
                 has_saved=has_saved,
                 prefix_text="Skipped duplicate transaction. ",
+                pending_invalid_dates=remaining_invalid_dates,
             )
 
         return {
@@ -913,6 +1038,7 @@ def handle_pending_workflow(
         transaction = dict(workflow.slots["transaction"])
         remaining = list(workflow.slots.get("remaining_transactions") or [])
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
+        remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
         if not cleaned_reply:
             return {
@@ -936,6 +1062,7 @@ def handle_pending_workflow(
                         "transaction": transaction,
                         "remaining_transactions": remaining,
                         "pending_duplicates": pending_dups,
+                        "pending_invalid_dates": remaining_invalid_dates,
                         "has_saved_transactions": has_saved,
                     },
                     missing_fields=["confirmation"],
@@ -957,6 +1084,7 @@ def handle_pending_workflow(
             has_saved=True,
             prefix_text=f"{transaction_response(transaction)} ",
             transactions_added=1,
+            pending_invalid_dates=remaining_invalid_dates,
         )
 
     if workflow.kind in {"affordability_amount", "what_if_amount"}:
@@ -1455,6 +1583,8 @@ async def quick_analysis_preview_api(
         result["amount_direction"] = amount_direction
         result["read_only"] = True
         return result
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     finally:
         os.remove(temp_path)
 
@@ -1814,6 +1944,7 @@ def quick_analysis_import(payload: dict):
     existing = get_transactions()
     imported = 0
     duplicates = 0
+    skipped_invalid_date = 0
 
     for transaction in transactions:
         try:
@@ -1827,13 +1958,23 @@ def quick_analysis_import(payload: dict):
         }:
             continue
 
+        raw_date = transaction.get("date")
+        if raw_date is not None and str(raw_date).strip() != "":
+            parsed_date = normalize_date(raw_date)
+            if not parsed_date or date.fromisoformat(parsed_date) > today_ist():
+                skipped_invalid_date += 1
+                continue
+            tx_date = parsed_date
+        else:
+            tx_date = None
+
         normalized = {
             "description": str(transaction.get("description") or "Unlabelled transaction"),
             "amount": amount,
             "type": transaction_type,
             "category": str(transaction.get("category") or "Other"),
             "frequency": transaction.get("frequency") or "one_time",
-            "date": transaction.get("date"),
+            "date": tx_date,
             "total_amount": transaction.get("total_amount"),
             "installment_amount": transaction.get("installment_amount"),
             "installments_total": transaction.get("installments_total"),
@@ -1848,7 +1989,11 @@ def quick_analysis_import(payload: dict):
         existing.append(normalized)
         imported += 1
 
-    return {"imported": imported, "duplicates": duplicates}
+    return {
+        "imported": imported,
+        "duplicates": duplicates,
+        "skipped_invalid_date": skipped_invalid_date,
+    }
 
 @app.post("/import-csv")
 async def import_csv_api(file: UploadFile = File(...)):
@@ -1992,22 +2137,26 @@ def _dispatch_chat_intent(
                 conversation_id,
             )
 
+        complete_transactions = []
+        incomplete_transactions = []
+        invalid_date_transactions = []
         for transaction in transactions:
             apply_explicit_income_description(
                 transaction,
                 request.message
             )
+            raw_date = transaction.get("date")
+            if raw_date is not None and str(raw_date).strip() != "":
+                normalized_date, date_error = validate_chat_transaction_date(raw_date)
+                if date_error:
+                    invalid_date_transactions.append(transaction)
+                    continue
+                transaction["date"] = normalized_date
 
-        complete_transactions = [
-            prepare_transaction(transaction)
-            for transaction in transactions
-            if not transaction_needs_description(transaction)
-        ]
-        incomplete_transactions = [
-            transaction
-            for transaction in transactions
-            if transaction_needs_description(transaction)
-        ]
+            if transaction_needs_description(transaction):
+                incomplete_transactions.append(transaction)
+            else:
+                complete_transactions.append(prepare_transaction(transaction))
 
         seen_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
         non_duplicates = []
@@ -2023,7 +2172,7 @@ def _dispatch_chat_intent(
         if non_duplicates:
             add_transactions(non_duplicates)
 
-        if incomplete_transactions or duplicate_transactions:
+        if invalid_date_transactions or incomplete_transactions or duplicate_transactions:
             prefix = ""
             if non_duplicates:
                 saved_parts = ", ".join(
@@ -2040,6 +2189,7 @@ def _dispatch_chat_intent(
                 has_saved=bool(non_duplicates),
                 prefix_text=prefix,
                 transactions_added=len(non_duplicates) or None,
+                pending_invalid_dates=invalid_date_transactions,
             )
 
         added_transactions = non_duplicates
@@ -2113,6 +2263,14 @@ def _dispatch_chat_intent(
                 "response": "Please provide the goal and target amount.",
                 "conversation_id": conversation_id,
             }
+
+        normalized_deadline, deadline_error = validate_goal_deadline(goal.get("deadline"))
+        if deadline_error:
+            return {
+                "response": deadline_error,
+                "conversation_id": conversation_id,
+            }
+        goal["deadline"] = normalized_deadline
 
         if goal.get("target") is None:
             pending_workflows.save(
@@ -2245,6 +2403,12 @@ def _dispatch_chat_intent(
         if not transaction_id or not cleaned_update:
             return {
                 "response": "Please provide the transaction you want to update.",
+                "conversation_id": conversation_id,
+            }
+
+        if "date" in cleaned_update:
+            return {
+                "response": "Changing a transaction's date from chat isn't supported yet. Please resend the update without the date.",
                 "conversation_id": conversation_id,
             }
 

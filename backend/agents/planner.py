@@ -4,7 +4,7 @@ from database.operations import (
     get_goals,
     get_transactions
 )
-from datetime import date
+from date_utils import today_ist
 
 
 def _attach_requested_context(
@@ -58,7 +58,7 @@ def calculate_plan(
         return {
              "no_data": True
         }
-    current_month = month or date.today().strftime("%Y-%m")
+    current_month = month or today_ist().strftime("%Y-%m")
 
     # Current month transactions
     current_transactions = [

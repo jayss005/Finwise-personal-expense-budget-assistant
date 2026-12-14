@@ -1,5 +1,5 @@
 from .db import get_db
-from datetime import date
+from date_utils import today_ist, validate_chat_transaction_date
 import re
 
 def add_transactions(transactions):
@@ -82,7 +82,7 @@ def get_available_months():
 
     db.close()
 
-    current_month = date.today().strftime("%Y-%m")
+    current_month = today_ist().strftime("%Y-%m")
     months = [row[0] for row in rows]
 
     if current_month not in months:
@@ -166,7 +166,8 @@ def update_transaction(transaction_id, data):
         "description",
         "amount",
         "category",
-        "frequency"
+        "frequency",
+        "date",
     }
     updates = {
         field: value
@@ -176,6 +177,12 @@ def update_transaction(transaction_id, data):
 
     if not updates:
         return False
+
+    if "date" in updates:
+        normalized_date, date_error = validate_chat_transaction_date(updates["date"])
+        if date_error:
+            raise ValueError(date_error)
+        updates["date"] = normalized_date
 
     db = get_db()
     try:
@@ -380,7 +387,7 @@ def update_goal_progress(goal_id, amount):
             "saving",
             "Savings",
             "one_time",
-            str(date.today()),
+            str(today_ist()),
             None,
             None,
             None,
@@ -541,7 +548,7 @@ def get_financial_summary(month=None):
 
     # A selected month makes historical imports visible in the overview.
     # Keep the current month as the default for existing API callers.
-    current_month = month or date.today().strftime("%Y-%m")
+    current_month = month or today_ist().strftime("%Y-%m")
 
     income = db.execute("""
         SELECT COALESCE(SUM(amount), 0)

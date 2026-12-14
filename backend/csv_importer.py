@@ -1,5 +1,11 @@
 import csv
-from datetime import datetime
+from datetime import date, datetime
+from date_utils import today_ist
+
+VALID_AMOUNT_DIRECTIONS = {"auto", "positive_income", "positive_expense"}
+_REFUND_KEYWORDS = ("refund", "cashback", "reversal", "refund received")
+_TRANSFER_KEYWORDS = ("transfer", "upi transfer", "self transfer", "fund transfer")
+_SAVING_KEYWORDS = ("saving", "savings", "recurring deposit", "investment", "fixed deposit")
 
 from database.operations import get_transactions, add_transaction
 
@@ -180,6 +186,23 @@ def inspect_csv(file_path):
     }
 
 
+def detect_type_by_direction(description, is_money_in):
+    text = description.lower()
+
+    if is_money_in:
+        if any(word in text for word in _REFUND_KEYWORDS):
+            return "refund"
+        if any(word in text for word in _TRANSFER_KEYWORDS):
+            return "transfer"
+        return "income"
+
+    if any(word in text for word in _TRANSFER_KEYWORDS):
+        return "transfer"
+    if any(word in text for word in _SAVING_KEYWORDS):
+        return "saving"
+    return "expense"
+
+
 def detect_type(description, amount, is_credit=False):
     text = description.lower()
 
@@ -327,8 +350,15 @@ def parse_csv(
     use_current_date_for_missing=True,
 ):
 
+    if amount_direction is not None and amount_direction not in VALID_AMOUNT_DIRECTIONS:
+        raise ValueError(
+            "Invalid amount_direction. Must be 'auto', 'positive_income', or 'positive_expense'."
+        )
+
     transactions = []
     duplicates = []
+    skipped_invalid_date = 0
+    skipped_invalid_date = 0
 
     existing = get_transactions()
 
@@ -360,10 +390,20 @@ def parse_csv(
                 ]
             )
 
-            transaction_date = normalize_date(date_value)
+            if date_value is None:
+                transaction_date = (
+                    today_ist().strftime("%Y-%m-%d")
+                    if use_current_date_for_missing
+                    else None
+                )
+            else:
+                transaction_date = normalize_date(date_value)
+                if not transaction_date or date.fromisoformat(transaction_date) > today_ist():
+                    skipped_invalid_date += 1
+                    continue
 
-            if not transaction_date and use_current_date_for_missing:
-                transaction_date = datetime.today().strftime("%Y-%m-%d")
+
+
 
 
             # --------------------------------
@@ -462,8 +502,8 @@ def parse_csv(
                     transaction_type = declared_type
                 elif amount_direction in {"positive_income", "positive_expense"}:
                     positive_is_income = amount_direction == "positive_income"
-                    is_income = positive_is_income != is_negative_amount(amount_value)
-                    transaction_type = "income" if is_income else "expense"
+                    is_money_in = positive_is_income != is_negative_amount(amount_value)
+                    transaction_type = detect_type_by_direction(description, is_money_in)
                 else:
                     transaction_type = detect_type(
                         description,
@@ -554,12 +594,12 @@ def parse_csv(
             )
 
 
-    return transactions, duplicates
+    return transactions, duplicates, skipped_invalid_date
 
 
 def import_csv(file_path):
 
-    transactions, duplicates = parse_csv(
+    transactions, duplicates, skipped_invalid_date = parse_csv(
         file_path
     )
 
@@ -572,6 +612,7 @@ def import_csv(file_path):
     return {
         "imported": len(transactions),
         "duplicates": len(duplicates),
+        "skipped_invalid_date": skipped_invalid_date,
         "transactions": transactions,
         "duplicate_transactions": duplicates
     }
@@ -579,7 +620,7 @@ def import_csv(file_path):
 
 def preview_csv(file_path, amount_direction=None, quick_analysis=False):
 
-    transactions, duplicates = parse_csv(
+    transactions, duplicates, skipped_invalid_date = parse_csv(
         file_path,
         amount_direction=amount_direction,
         use_declared_type=quick_analysis,
@@ -594,6 +635,7 @@ def preview_csv(file_path, amount_direction=None, quick_analysis=False):
         ),
         "new_transactions": len(transactions),
         "duplicates": len(duplicates),
+        "skipped_invalid_date": skipped_invalid_date,
         "transactions": transactions,
         "duplicate_transactions": duplicates
     }
