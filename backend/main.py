@@ -1528,9 +1528,10 @@ def goals():
 async def preview_csv_api(file: UploadFile = File(...)):
 
     if not file.filename.lower().endswith(".csv"):
-        return {
-            "error": "Please upload a CSV file."
-        }
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a CSV file.",
+        )
 
     contents = await file.read()
 
@@ -1557,9 +1558,10 @@ async def quick_analysis_preview_api(
 ):
     """Read a statement for review without adding anything to SQLite."""
     if not file.filename.lower().endswith(".csv"):
-        return {
-            "error": "Quick Analysis currently supports CSV files only."
-        }
+        raise HTTPException(
+            status_code=400,
+            detail="Quick Analysis currently supports CSV files only.",
+        )
 
     contents = await file.read()
 
@@ -1594,7 +1596,10 @@ def quick_analysis_report(payload: dict):
     transactions = payload.get("transactions", [])
 
     if not isinstance(transactions, list) or not transactions:
-        return {"error": "Upload a statement with at least one readable transaction first."}
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a statement with at least one readable transaction first.",
+        )
 
     return build_quick_report(transactions)
 
@@ -1604,7 +1609,10 @@ def quick_analysis_insights(payload: dict):
     report = payload.get("report")
 
     if not isinstance(report, dict) or not report.get("transaction_count"):
-        return {"error": "Generate a statement report before requesting insights."}
+        raise HTTPException(
+            status_code=400,
+            detail="Generate a statement report before requesting insights.",
+        )
 
     prompt = (
         "Review this uploaded bank-statement report. Give 3-4 concise, useful "
@@ -1830,10 +1838,16 @@ def quick_analysis_question(payload: dict):
     report = payload.get("report")
 
     if not question:
-        return {"error": "Enter a question about this statement."}
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a question about this statement.",
+        )
 
     if not isinstance(report, dict) or not report.get("transaction_count"):
-        return {"error": "Generate a statement report before asking a question."}
+        raise HTTPException(
+            status_code=400,
+            detail="Generate a statement report before asking a question.",
+        )
 
     goal = statement_goal_details(question)
     if goal:
@@ -1906,7 +1920,10 @@ def quick_analysis_question(payload: dict):
         amount = statement_question_amount(question)
 
     if intent in {"affordability", "what_if"} and amount is None:
-        return {"error": "Please include the purchase amount in your question."}
+        raise HTTPException(
+            status_code=400,
+            detail="Please include the purchase amount in your question.",
+        )
 
     plan = dict(report)
     plan["analysis_scope"] = "uploaded statement only; these transactions are not imported"
@@ -1939,7 +1956,10 @@ def quick_analysis_import(payload: dict):
     transactions = payload.get("transactions", [])
 
     if not isinstance(transactions, list) or not transactions:
-        return {"error": "There are no new statement transactions to import."}
+        raise HTTPException(
+            status_code=400,
+            detail="There are no new statement transactions to import.",
+        )
 
     existing = get_transactions()
     imported = 0
@@ -1999,9 +2019,10 @@ def quick_analysis_import(payload: dict):
 async def import_csv_api(file: UploadFile = File(...)):
 
     if not file.filename.lower().endswith(".csv"):
-        return {
-            "error": "Please upload a CSV file."
-        }
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a CSV file.",
+        )
 
     contents = await file.read()
 

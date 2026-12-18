@@ -6,6 +6,24 @@ const getCurrentMonth = () => {
   return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
 };
 
+const getResponseErrorMessage = async (res) => {
+  try {
+    const data = await res.json();
+    if (typeof data?.detail === 'string' && data.detail) {
+      return data.detail;
+    }
+    if (Array.isArray(data?.detail)) {
+      const messages = data.detail.map((item) => item?.msg).filter(Boolean);
+      if (messages.length > 0) {
+        return messages.join('; ');
+      }
+    }
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `Request failed (status ${res.status})`;
+};
+
 const IconOverview = () => (
   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
@@ -789,15 +807,11 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        throw new Error('Statement preview failed');
+        setError(await getResponseErrorMessage(res));
+        return;
       }
 
       const data = await res.json();
-
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
 
       setPreview(data);
       setReport(null);
@@ -825,15 +839,11 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        throw new Error('Statement question failed');
+        setError(await getResponseErrorMessage(res));
+        return;
       }
 
       const data = await res.json();
-
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
 
       setAnswer({ question, ...data });
       setQuestion('');
@@ -865,18 +875,17 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        throw new Error('Statement import failed');
+        setError(await getResponseErrorMessage(res));
+        return;
       }
 
       const data = await res.json();
 
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
-
       await onImportComplete();
-      alert(`${data.imported} transaction(s) imported. ${data.duplicates} duplicate(s) skipped.`);
+      const skippedNote = data.skipped_invalid_date > 0
+        ? ` ${data.skipped_invalid_date} skipped due to invalid or future date.`
+        : '';
+      alert(`${data.imported} transaction(s) imported. ${data.duplicates} duplicate(s) skipped.${skippedNote}`);
     } catch (requestError) {
       console.error('Quick Analysis import failed:', requestError);
       setError('Could not import these statement transactions.');
@@ -899,15 +908,11 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        throw new Error('Report generation failed');
+        setError(await getResponseErrorMessage(res));
+        return;
       }
 
       const data = await res.json();
-
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
 
       setReport(data);
       setInsights(null);
@@ -933,15 +938,11 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        throw new Error('Insight generation failed');
+        setError(await getResponseErrorMessage(res));
+        return;
       }
 
       const data = await res.json();
-
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
 
       setInsights(data);
     } catch (requestError) {
@@ -984,7 +985,7 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
             />
             <button
               type="button"
-              onClick={previewStatement}
+              onClick={() => previewStatement()}
               disabled={!file || loading}
               className="shrink-0 px-3 py-2 text-xs font-medium rounded bg-[#1a1a1e] text-white disabled:bg-[#b8b8b4] disabled:cursor-not-allowed hover:opacity-90 transition"
             >
@@ -1065,6 +1066,12 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
                 <p className="text-lg font-semibold text-[#1a1a1e] mt-1">{preview.duplicates}</p>
               </div>
             </div>
+
+            {preview.skipped_invalid_date > 0 && (
+              <p className="text-xs text-amber-700">
+                {preview.skipped_invalid_date} row(s) skipped due to invalid or future dates.
+              </p>
+            )}
 
             <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-[#e5e5e0]">
@@ -1567,15 +1574,11 @@ const previewCSV = async () => {
     );
 
     if (!res.ok) {
-      throw new Error("CSV preview failed");
+      alert(await getResponseErrorMessage(res));
+      return;
     }
 
     const data = await res.json();
-
-    if (data.error) {
-      alert(data.error);
-      return;
-    }
 
     setCsvPreview(data);
   } catch (error) {
@@ -1603,7 +1606,8 @@ const importCSV = async () => {
     );
 
     if (!res.ok) {
-      throw new Error("CSV import failed");
+      alert(await getResponseErrorMessage(res));
+      return;
     }
 
     const data = await res.json();
@@ -1614,8 +1618,16 @@ const importCSV = async () => {
     setCsvPreview(null);
     setShowCsvModal(false);
 
+    if (typeof data.imported !== "number") {
+      alert("Could not import the CSV file.");
+      return;
+    }
+
+    const skippedNote = data.skipped_invalid_date > 0
+      ? ` ${data.skipped_invalid_date} skipped due to invalid or future date.`
+      : "";
     alert(
-      `${data.imported} transactions imported successfully.`
+      `${data.imported} transactions imported successfully.${skippedNote}`
     );
   } catch (error) {
     console.error("CSV import failed:", error);
@@ -2007,6 +2019,12 @@ onImportCSV={() => {
             </div>
 
           </div>
+
+          {csvPreview.skipped_invalid_date > 0 && (
+            <p className="text-xs text-amber-700 mb-3">
+              {csvPreview.skipped_invalid_date} row(s) skipped due to invalid or future dates.
+            </p>
+          )}
 
           <div className="max-h-64 overflow-y-auto border border-[#e5e5e0] rounded-lg">
 
