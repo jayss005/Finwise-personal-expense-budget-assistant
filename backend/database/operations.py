@@ -1,5 +1,5 @@
 from .db import get_db
-from date_utils import today_ist, validate_chat_transaction_date
+from date_utils import now_ist_iso, today_ist, validate_chat_transaction_date
 import re
 
 def add_transactions(transactions):
@@ -624,7 +624,165 @@ def reset_all_data():
         db.execute("DELETE FROM transactions")
         db.execute("DELETE FROM budgets")
         db.execute("DELETE FROM goals")
+        db.execute("DELETE FROM chat_messages")
+        db.execute("DELETE FROM conversations")
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+MAX_CONVERSATION_ID_LEN = 100
+MAX_CONVERSATION_TITLE_LEN = 50
+
+
+def _normalize_conversation_id(conversation_id: str) -> str:
+    return str(conversation_id)[:MAX_CONVERSATION_ID_LEN]
+
+
+def _build_conversation_title(user_message: str) -> str:
+    collapsed = " ".join(str(user_message or "").split())
+    return collapsed[:MAX_CONVERSATION_TITLE_LEN]
+
+
+def save_chat_turn(
+    conversation_id: str,
+    user_message: str,
+    assistant_reply: str,
+    pending_workflow: str | None = None,
+) -> None:
+    """Persist a user message and assistant reply in a single transaction."""
+    conv_id = _normalize_conversation_id(conversation_id)
+    now_iso = now_ist_iso()
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute(
+            "SELECT id FROM conversations WHERE id = ?",
+            (conv_id,),
+        ).fetchone()
+        if existing is None:
+            db.execute(
+                """
+                INSERT INTO conversations (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (conv_id, _build_conversation_title(user_message), now_iso, now_iso),
+            )
+        else:
+            db.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now_iso, conv_id),
+            )
+
+        db.execute(
+            """
+            INSERT INTO chat_messages (conversation_id, role, content, pending_workflow, created_at)
+            VALUES (?, 'user', ?, NULL, ?)
+            """,
+            (conv_id, user_message, now_iso),
+        )
+        db.execute(
+            """
+            INSERT INTO chat_messages (conversation_id, role, content, pending_workflow, created_at)
+            VALUES (?, 'assistant', ?, ?, ?)
+            """,
+            (conv_id, assistant_reply, pending_workflow, now_iso),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def list_conversations(limit: int = 50) -> list[dict]:
+    """Return conversations ordered newest-first by updated_at."""
+    db = get_db()
+    try:
+        rows = db.execute(
+            """
+            SELECT id, title, updated_at
+            FROM conversations
+            ORDER BY updated_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            {"id": row[0], "title": row[1], "updated_at": row[2]}
+            for row in rows
+        ]
+    finally:
+        db.close()
+
+
+def get_conversation_detail(conversation_id: str) -> dict | None:
+    """Return a conversation's metadata and last 200 messages in chronological order."""
+    conv_id = _normalize_conversation_id(conversation_id)
+    db = get_db()
+    try:
+        conv = db.execute(
+            "SELECT id, title FROM conversations WHERE id = ?",
+            (conv_id,),
+        ).fetchone()
+        if conv is None:
+            return None
+
+        rows = db.execute(
+            """
+            SELECT id, role, content, pending_workflow, created_at
+            FROM (
+                SELECT id, role, content, pending_workflow, created_at
+                FROM chat_messages
+                WHERE conversation_id = ?
+                ORDER BY id DESC
+                LIMIT 200
+            )
+            ORDER BY id ASC
+            """,
+            (conv_id,),
+        ).fetchall()
+        return {
+            "id": conv[0],
+            "title": conv[1],
+            "messages": [
+                {
+                    "id": row[0],
+                    "role": row[1],
+                    "content": row[2],
+                    "pending_workflow": row[3],
+                    "created_at": row[4],
+                }
+                for row in rows
+            ],
+        }
+    finally:
+        db.close()
+
+
+def delete_conversation(conversation_id: str) -> bool:
+    """Delete a conversation and its messages in a single transaction."""
+    conv_id = _normalize_conversation_id(conversation_id)
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        cursor = db.execute(
+            "DELETE FROM conversations WHERE id = ?",
+            (conv_id,),
+        )
+        if cursor.rowcount == 0:
+            db.rollback()
+            return False
+        db.execute(
+            "DELETE FROM chat_messages WHERE conversation_id = ?",
+            (conv_id,),
+        )
+        db.commit()
+        return True
     except Exception:
         db.rollback()
         raise

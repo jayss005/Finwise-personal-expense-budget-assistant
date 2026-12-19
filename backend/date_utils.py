@@ -17,6 +17,11 @@ def today_ist() -> date:
     return datetime.now(IST).date()
 
 
+def now_ist_iso() -> str:
+    """Return the current timestamp as an ISO-8601 string in IST (+05:30)."""
+    return datetime.now(IST).isoformat()
+
+
 def parse_chat_date_input(raw_value: str) -> date | None:
     """Parse YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, 'today', or 'yesterday'."""
     text = str(raw_value or "").strip()

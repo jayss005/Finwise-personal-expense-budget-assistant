@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import (
     BaseModel, ConfigDict, Field, ValidationError, field_validator,
@@ -61,7 +61,11 @@ from database.operations import (
     get_available_months,
     get_budgets,
     get_goals,
-    get_financial_summary
+    get_financial_summary,
+    save_chat_turn,
+    list_conversations,
+    get_conversation_detail,
+    delete_conversation,
 )
 from agents.planner import calculate_plan
 from agents.advisor import create_advisor, create_advisor_task
@@ -2044,10 +2048,37 @@ async def import_csv_api(file: UploadFile = File(...)):
 @app.post("/reset")
 def reset():
     reset_all_data()
+    pending_workflows.clear_all()
 
     return {
         "response": "All financial data has been reset."
     }
+
+
+@app.get("/conversations")
+def get_conversations(limit: int = Query(default=50, ge=1, le=200)):
+    return list_conversations(limit=limit)
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: str):
+    detail = get_conversation_detail(conversation_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    workflow = pending_workflows.get(conversation_id)
+    detail["pending_workflow"] = workflow.kind if workflow is not None else None
+    return detail
+
+
+@app.delete("/conversations/{conversation_id}")
+def delete_conversation_api(conversation_id: str):
+    if not delete_conversation(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    pending_workflows.clear(conversation_id)
+    return {
+        "response": "Conversation deleted successfully."
+    }
+
 
 @app.post("/chat")
 def chat(request: ChatRequest):
@@ -2066,15 +2097,27 @@ def chat(request: ChatRequest):
                 result["response"] = f"{notice} {result['response']}"
             else:
                 result["response"] = notice
-            return result
+        else:
+            result = handle_pending_workflow(
+                active_workflow,
+                request.message,
+                conversation_id,
+            )
+    else:
+        result = _run_normal_chat(request, conversation_id)
 
-        return handle_pending_workflow(
-            active_workflow,
-            request.message,
+    save_started_at = time.perf_counter()
+    try:
+        save_chat_turn(
             conversation_id,
+            request.message,
+            str(result.get("response") or ""),
+            result.get("pending_workflow"),
         )
+    except Exception as exc:
+        _log_step_failure("chat_history_save", exc, save_started_at)
 
-    return _run_normal_chat(request, conversation_id)
+    return result
 
 
 def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, Any]:

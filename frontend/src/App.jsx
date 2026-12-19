@@ -6,6 +6,71 @@ const getCurrentMonth = () => {
   return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
 };
 
+const CONVERSATION_STORAGE_KEY = "finwise_conversation_id";
+
+const generateConversationId = () =>
+  globalThis.crypto?.randomUUID?.() ?? `finwise-${Date.now()}-${Math.random()}`;
+
+const readStoredConversationId = () => {
+  try {
+    return window.localStorage.getItem(CONVERSATION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+};
+
+const writeStoredConversationId = (id) => {
+  try {
+    if (id) {
+      window.localStorage.setItem(CONVERSATION_STORAGE_KEY, id);
+    } else {
+      window.localStorage.removeItem(CONVERSATION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors when localStorage is blocked
+  }
+};
+
+const formatMessageTime = (value) => {
+  const date = value ? new Date(value) : new Date();
+  if (Number.isNaN(date.getTime())) {
+    return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+};
+
+const formatHistoryDate = (value) => {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+};
+
+const buildUiMessagesFromConversation = (detail) => {
+  const serverMessages = detail?.messages || [];
+  const mapped = serverMessages.map((msg) => ({
+    sender: msg.role === "user" ? "user" : "assistant",
+    text: msg.content,
+    time: formatMessageTime(msg.created_at),
+  }));
+
+  const lastAssistantMsg = [...serverMessages]
+    .reverse()
+    .find((m) => m.role === "assistant");
+  if (lastAssistantMsg?.pending_workflow && detail?.pending_workflow === null) {
+    mapped.push({
+      sender: "assistant",
+      text: "That question is no longer waiting for an answer. Please send your request again.",
+      time: formatMessageTime(new Date().toISOString()),
+    });
+  }
+  return mapped;
+};
+
 const getResponseErrorMessage = async (res) => {
   try {
     const data = await res.json();
@@ -1487,9 +1552,13 @@ export default function App() {
   });
 
   const [messages, setMessages] = useState([]);
+  const [restoringChat, setRestoringChat] = useState(true);
+  const [conversations, setConversations] = useState([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const messagesEndRef = useRef(null);
   const conversationIdRef = useRef(
-    globalThis.crypto?.randomUUID?.() ?? `finwise-${Date.now()}-${Math.random()}`
+    readStoredConversationId() || generateConversationId()
   );
   const [transactions, setTransactions] = useState([]);
   const [budgets, setBudgets] = useState([]);
@@ -1666,8 +1735,13 @@ const handleResetEverything = async () => {
       throw new Error("Reset failed");
     }
 
-    // Immediately clear chat and loading state
+    // Rotate conversation id, clear chat, and empty history list
+    const nextConversationId = generateConversationId();
+    conversationIdRef.current = nextConversationId;
+    writeStoredConversationId(nextConversationId);
     setMessages([]);
+    setConversations([]);
+    setHistoryOpen(false);
     setLoading(false);
 
     // Refresh dashboard
@@ -1686,11 +1760,109 @@ useEffect(() => {
   loadSummary();
 }, [selectedMonth]);
 
+const loadConversations = async () => {
+  setHistoryLoading(true);
+  try {
+    const res = await fetch("http://127.0.0.1:8000/conversations");
+    if (!res.ok) {
+      alert(await getResponseErrorMessage(res));
+      return [];
+    }
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : [];
+    setConversations(list);
+    return list;
+  } catch (error) {
+    console.error("Failed to load conversations:", error);
+    return [];
+  } finally {
+    setHistoryLoading(false);
+  }
+};
+
+const openConversation = async (id, { silentNotFound = false } = {}) => {
+  const res = await fetch(`http://127.0.0.1:8000/conversations/${encodeURIComponent(id)}`);
+  if (res.status === 404 && silentNotFound) {
+    return false;
+  }
+  if (!res.ok) {
+    alert(await getResponseErrorMessage(res));
+    return false;
+  }
+  const detail = await res.json();
+  conversationIdRef.current = detail.id;
+  writeStoredConversationId(detail.id);
+  setMessages(buildUiMessagesFromConversation(detail));
+  setHistoryOpen(false);
+  return true;
+};
+
+const startNewChat = () => {
+  const nextId = generateConversationId();
+  conversationIdRef.current = nextId;
+  writeStoredConversationId(nextId);
+  setMessages([]);
+  setHistoryOpen(false);
+};
+
+const handleDeleteConversation = async (e, id) => {
+  e.stopPropagation();
+  const confirmed = window.confirm("Delete this conversation?");
+  if (!confirmed) return;
+
+  try {
+    const res = await fetch(
+      `http://127.0.0.1:8000/conversations/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      alert(await getResponseErrorMessage(res));
+      return;
+    }
+    setConversations((prev) => prev.filter((item) => item.id !== id));
+    if (conversationIdRef.current === id) {
+      startNewChat();
+    }
+  } catch (error) {
+    console.error("Failed to delete conversation:", error);
+    alert("Could not delete conversation.");
+  }
+};
+
 useEffect(() => {
   loadTransactions();
   loadAvailableMonths();
   loadBudgets();
   loadGoals();
+
+  const restoreChat = async () => {
+    setRestoringChat(true);
+    try {
+      const storedId = readStoredConversationId();
+      if (storedId) {
+        const opened = await openConversation(storedId, { silentNotFound: true });
+        if (opened) {
+          await loadConversations();
+          return;
+        }
+      }
+
+      const list = await loadConversations();
+      if (list.length > 0) {
+        const opened = await openConversation(list[0].id);
+        if (opened) return;
+      }
+
+      startNewChat();
+    } catch (error) {
+      console.error("Failed to restore chat:", error);
+      startNewChat();
+    } finally {
+      setRestoringChat(false);
+    }
+  };
+
+  restoreChat();
 }, []);
 
 console.log("Transactions:", transactions);
@@ -1710,10 +1882,7 @@ console.log("Transactions:", transactions);
   if (
     ["hello", "hi", "hey", "hii", "hello there"].includes(text)
   ) {
-    const timestamp = new Date().toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const timestamp = formatMessageTime(new Date().toISOString());
 
     setMessages((prev) => [
       ...prev,
@@ -1732,10 +1901,7 @@ console.log("Transactions:", transactions);
     return;
   }
 
-  const timestamp = new Date().toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const timestamp = formatMessageTime(new Date().toISOString());
 
   const userMsg = {
     sender: "user",
@@ -1764,6 +1930,10 @@ console.log("Transactions:", transactions);
     }
 
     const data = await res.json();
+    if (data.conversation_id) {
+      conversationIdRef.current = data.conversation_id;
+      writeStoredConversationId(data.conversation_id);
+    }
 
     // Add AI response
     setMessages((prev) => [
@@ -1771,15 +1941,12 @@ console.log("Transactions:", transactions);
       {
         sender: "assistant",
         text: data.response,
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        time: formatMessageTime(new Date().toISOString()),
       },
     ]);
 
-    // Refresh dashboard data
-    await refreshDashboard();
+    // Refresh dashboard data and conversation history
+    await Promise.all([refreshDashboard(), loadConversations()]);
 
   } catch (err) {
     console.error("Chat request failed:", err);
@@ -1789,30 +1956,12 @@ console.log("Transactions:", transactions);
       {
         sender: "assistant",
         text: "I couldn't connect to the finance backend. Please make sure the backend is running.",
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        time: formatMessageTime(new Date().toISOString()),
       },
     ]);
   } finally {
     setLoading(false);
   }
-};
-
-const clearChat = () => {
-  conversationIdRef.current =
-    globalThis.crypto?.randomUUID?.() ?? `finwise-${Date.now()}-${Math.random()}`;
-  setMessages([
-    {
-      sender: "assistant",
-      text: "Hello! I'm your finance assistant. How can I help you today?",
-      time: new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-    },
-  ]);
 };
 
 
@@ -1841,20 +1990,89 @@ const clearChat = () => {
         {/* Chat / Assistant Feed */}
         <section className="flex-1 overflow-y-auto px-4 md:px-6 py-5 flex flex-col justify-between">
           <div className="max-w-3xl w-full mx-auto flex-1 flex flex-col">
-            <div className="flex items-center gap-2 mb-4 pb-2 border-b border-[#e5e5e0]">
+            <div className="relative flex items-center gap-2 mb-4 pb-2 border-b border-[#e5e5e0]">
               <IconSparkles />
               <span className="text-xs font-semibold text-[#1a1a1e]">Finance Assistant</span>
               <span className="w-1.5 h-1.5 rounded-full bg-teal-700 ml-auto" />
-                <button
-    onClick={clearChat}
-    className="text-xs font-medium text-[#73737c] hover:text-[#1a1a1e] px-2 py-1 rounded-md hover:bg-[#f0f0ec] transition"
-  >
-    Clear chat
-  </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !historyOpen;
+                  setHistoryOpen(next);
+                  if (next) {
+                    loadConversations();
+                  }
+                }}
+                className="text-xs font-medium text-[#73737c] hover:text-[#1a1a1e] px-2 py-1 rounded-md hover:bg-[#f0f0ec] transition"
+              >
+                History
+              </button>
+              <button
+                type="button"
+                onClick={startNewChat}
+                className="text-xs font-medium text-[#73737c] hover:text-[#1a1a1e] px-2 py-1 rounded-md hover:bg-[#f0f0ec] transition"
+              >
+                New chat
+              </button>
 
+              {historyOpen && (
+                <div className="absolute right-0 top-9 z-20 w-72 max-h-72 overflow-y-auto rounded-lg border border-[#e5e5e0] bg-white shadow-md p-1.5">
+                  {historyLoading && conversations.length === 0 ? (
+                    <div className="px-2.5 py-2 text-xs text-[#73737c]">Loading history...</div>
+                  ) : conversations.length === 0 ? (
+                    <div className="px-2.5 py-2 text-xs text-[#73737c]">No saved conversations yet.</div>
+                  ) : (
+                    conversations.map((conv) => {
+                      const isActive = conv.id === conversationIdRef.current;
+                      return (
+                        <div
+                          key={conv.id}
+                          onClick={() => openConversation(conv.id)}
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md cursor-pointer text-xs transition ${
+                            isActive ? "bg-[#f0f0ec] font-medium" : "hover:bg-[#f7f7f5]"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[#1a1a1e]">
+                              {conv.title || "Untitled conversation"}
+                            </div>
+                            <div className="text-[11px] text-[#73737c]">
+                              {formatHistoryDate(conv.updated_at)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label="Delete conversation"
+                            title="Delete conversation"
+                            onClick={(e) => handleDeleteConversation(e, conv.id)}
+                            className="shrink-0 text-[#73737c] hover:text-red-600 p-1 rounded hover:bg-[#e5e5e0]/60 transition"
+                          >
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              viewBox="0 0 16 16"
+                              fill="currentColor"
+                              className="w-3.5 h-3.5"
+                            >
+                              <path
+                                fillRule="evenodd"
+                                d="M5 3.25V4H2.75a.75.75 0 0 0 0 1.5h.3l.815 8.15A1.5 1.5 0 0 0 5.357 15h5.285a1.5 1.5 0 0 0 1.493-1.35l.815-8.15h.3a.75.75 0 0 0 0-1.5H11v-.75A2.25 2.25 0 0 0 8.75 1h-1.5A2.25 2.25 0 0 0 5 3.25Zm2.25-.75a.75.75 0 0 0-.75.75V4h3v-.75a.75.75 0 0 0-.75-.75h-1.5ZM6.05 6a.75.75 0 0 1 .787.713l.275 5.5a.75.75 0 0 1-1.498.075l-.275-5.5A.75.75 0 0 1 6.05 6Zm3.9 0a.75.75 0 0 1 .712.787l-.275 5.5a.75.75 0 0 1-1.498-.075l.275-5.5a.75.75 0 0 1 .786-.711Z"
+                                clipRule="evenodd"
+                              />
+                            </svg>
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
             </div>
 
-            {messages.length === 0 ? (
+            {restoringChat ? (
+  <div className="my-auto text-center py-6 px-4 text-xs text-[#73737c]">
+    Loading conversation...
+  </div>
+) : messages.length === 0 ? (
   <div className="my-auto text-center py-6 px-4">
     <h3 className="text-xs font-medium uppercase tracking-wider text-[#73737c]">
       Finance Assistant

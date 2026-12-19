@@ -94,5 +94,30 @@ def init_db():
         ON goals (lower(trim(name)))
     """)
 
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+            content TEXT NOT NULL,
+            pending_workflow TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_id_id
+        ON chat_messages (conversation_id, id)
+    """)
+
     db.commit()
     db.close()
