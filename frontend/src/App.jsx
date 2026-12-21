@@ -6,6 +6,70 @@ const getCurrentMonth = () => {
   return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
 };
 
+const formatMonthLabel = (monthValue) => {
+  if (!monthValue) return '';
+  const date = new Date(`${monthValue}-01T00:00:00`);
+  return Number.isNaN(date.getTime())
+    ? monthValue
+    : date.toLocaleString('en-IN', { month: 'long', year: 'numeric' });
+};
+
+const buildAvailableMonths = (transactions, selectedMonth) => {
+  const months = new Set();
+  const currentMonth = getCurrentMonth();
+  if (currentMonth) months.add(currentMonth);
+  if (selectedMonth) months.add(selectedMonth);
+
+  for (const tx of transactions || []) {
+    if (typeof tx?.date === 'string' && /^\d{4}-\d{2}/.test(tx.date)) {
+      months.add(tx.date.slice(0, 7));
+    }
+  }
+
+  return Array.from(months).sort((a, b) => b.localeCompare(a));
+};
+
+const promptMonthSwitchAfterImport = ({
+  importedCount,
+  previewRows,
+  selectedMonth,
+  onSwitchMonth,
+}) => {
+  if (!importedCount || !Array.isArray(previewRows) || previewRows.length === 0) {
+    return false;
+  }
+
+  const importedMonths = Array.from(
+    new Set(
+      previewRows
+        .map((row) => (typeof row?.date === 'string' ? row.date.slice(0, 7) : ''))
+        .filter((month) => /^\d{4}-\d{2}$/.test(month))
+    )
+  ).sort((a, b) => b.localeCompare(a));
+
+  if (importedMonths.length === 0 || !importedMonths.some((m) => m !== selectedMonth)) {
+    return false;
+  }
+
+  const latestMonth = importedMonths[0];
+  const latestLabel = formatMonthLabel(latestMonth);
+  const otherMonthsCount = importedMonths.length - 1;
+  const otherMonthsNote =
+    otherMonthsCount > 0
+      ? ` (and ${otherMonthsCount} other ${otherMonthsCount === 1 ? 'month' : 'months'})`
+      : '';
+
+  const confirmed = window.confirm(
+    `Imported ${importedCount} transactions dated ${latestLabel}${otherMonthsNote}. Switch to ${latestLabel} now?`
+  );
+
+  if (confirmed && onSwitchMonth) {
+    onSwitchMonth(latestMonth);
+  }
+
+  return true;
+};
+
 const CONVERSATION_STORAGE_KEY = "finwise_conversation_id";
 const CHATS_COLLAPSED_STORAGE_KEY = "finwise_sidebar_chats_collapsed";
 
@@ -118,22 +182,26 @@ const buildUiMessagesFromConversation = (detail) => {
   return mapped;
 };
 
-const getResponseErrorMessage = async (res) => {
-  try {
-    const data = await res.json();
-    if (typeof data?.detail === 'string' && data.detail) {
-      return data.detail;
-    }
-    if (Array.isArray(data?.detail)) {
-      const messages = data.detail.map((item) => item?.msg).filter(Boolean);
-      if (messages.length > 0) {
-        return messages.join('; ');
+const DIRECT_ERROR_STATUSES = new Set([400, 404, 409, 422]);
+
+const getResponseErrorMessage = async (res, fallbackMessage = 'Request failed') => {
+  if (DIRECT_ERROR_STATUSES.has(res.status)) {
+    try {
+      const data = await res.json();
+      if (typeof data?.detail === 'string' && data.detail) {
+        return data.detail;
       }
+      if (Array.isArray(data?.detail)) {
+        const messages = data.detail.map((item) => item?.msg).filter(Boolean);
+        if (messages.length > 0) {
+          return messages.join('; ');
+        }
+      }
+    } catch {
+      // ignore JSON parse failure
     }
-  } catch {
-    // ignore JSON parse failure
   }
-  return `Request failed (status ${res.status})`;
+  return `${fallbackMessage} (status ${res.status})`;
 };
 
 const IconOverview = () => (
@@ -415,14 +483,10 @@ const Sidebar = ({
 };
 
 const Header = ({ onMobileMenuClick, selectedMonth, onMonthChange, availableMonths }) => {
-  const monthOptions = availableMonths.map((value) => {
-    const month = new Date(`${value}-01T00:00:00`);
-
-    return {
-      value,
-      label: month.toLocaleString('en-IN', { month: 'long', year: 'numeric' }),
-    };
-  });
+  const monthOptions = availableMonths.map((value) => ({
+    value,
+    label: formatMonthLabel(value),
+  }));
 
   return (
     <header className="border-b border-[#e5e5e0] bg-[#f9f9f8] px-6 py-3.5 flex items-center justify-between sticky top-0 z-10">
@@ -677,10 +741,12 @@ const ChatInput = ({ onSend, loading }) => {
 
 const TransactionsPage = ({
   transactions,
+  selectedMonth,
   refreshDashboard,
   onImportCSV,
 }) => {
   const [editingTransaction, setEditingTransaction] = useState(null);
+  const [showAllMonths, setShowAllMonths] = useState(false);
 
   const [form, setForm] = useState({
     description: "",
@@ -772,6 +838,14 @@ const TransactionsPage = ({
     }
   };
 
+  const visibleTransactions = showAllMonths
+    ? transactions
+    : transactions.filter(
+        (transaction) =>
+          typeof transaction.date === "string" &&
+          transaction.date.startsWith(selectedMonth)
+      );
+
   return (
     <>
       <section className="flex-1 overflow-y-auto px-6 py-6">
@@ -785,27 +859,38 @@ const TransactionsPage = ({
   </h2>
 
   <p className="text-xs text-[#73737c] mt-1">
-    Your recent financial activity
+    Your recent financial activity · {showAllMonths ? "All months" : formatMonthLabel(selectedMonth)}
   </p>
 </div>
-             <button
-              type="button"
-    onClick={onImportCSV}
-    className="px-3 py-2 text-sm font-medium rounded-lg bg-[#1a1a1e] text-white hover:opacity-90 transition"
-  >
-    Import CSV
-  </button>
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-2 text-xs text-[#73737c] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showAllMonths}
+                  onChange={(e) => setShowAllMonths(e.target.checked)}
+                  className="rounded border-[#deded9] text-[#1a1a1e] focus:ring-0 cursor-pointer"
+                />
+                Show all months
+              </label>
+              <button
+                type="button"
+                onClick={onImportCSV}
+                className="px-3 py-2 text-sm font-medium rounded-lg bg-[#1a1a1e] text-white hover:opacity-90 transition"
+              >
+                Import CSV
+              </button>
+            </div>
           </div>
 
           {/* Transactions */}
           <div className="bg-[#f4f4f2] border border-[#e5e5e0] rounded overflow-hidden">
 
-            {transactions.length === 0 ? (
+            {visibleTransactions.length === 0 ? (
               <div className="p-10 text-center text-sm text-[#73737c]">
-                No transactions yet.
+                {showAllMonths ? "No transactions yet." : "No transactions for this month."}
               </div>
             ) : (
-              transactions.map((transaction) => (
+              visibleTransactions.map((transaction) => (
                 <div
                   key={transaction.id}
                   className="flex items-center justify-between px-4 py-3 border-b border-[#e5e5e0] last:border-b-0"
@@ -1015,7 +1100,7 @@ const TransactionsPage = ({
   );
 };
 
-const QuickAnalysisPage = ({ onImportComplete }) => {
+const QuickAnalysisPage = ({ onImportComplete, selectedMonth, onSelectMonth }) => {
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -1047,7 +1132,7 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        setError(await getResponseErrorMessage(res));
+        setError(await getResponseErrorMessage(res, 'Could not read this file. Please try a CSV bank statement.'));
         return;
       }
 
@@ -1079,7 +1164,7 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        setError(await getResponseErrorMessage(res));
+        setError(await getResponseErrorMessage(res, 'Could not answer that question for this statement.'));
         return;
       }
 
@@ -1115,17 +1200,25 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        setError(await getResponseErrorMessage(res));
+        setError(await getResponseErrorMessage(res, 'Could not import these statement transactions.'));
         return;
       }
 
       const data = await res.json();
 
       await onImportComplete();
-      const skippedNote = data.skipped_invalid_date > 0
-        ? ` ${data.skipped_invalid_date} skipped due to invalid or future date.`
-        : '';
-      alert(`${data.imported} transaction(s) imported. ${data.duplicates} duplicate(s) skipped.${skippedNote}`);
+      const prompted = promptMonthSwitchAfterImport({
+        importedCount: data.imported,
+        previewRows: preview?.transactions,
+        selectedMonth,
+        onSwitchMonth: onSelectMonth,
+      });
+      if (!prompted) {
+        const skippedNote = data.skipped_invalid_date > 0
+          ? ` ${data.skipped_invalid_date} skipped due to invalid or future date.`
+          : '';
+        alert(`${data.imported} transaction(s) imported. ${data.duplicates} duplicate(s) skipped.${skippedNote}`);
+      }
     } catch (requestError) {
       console.error('Quick Analysis import failed:', requestError);
       setError('Could not import these statement transactions.');
@@ -1148,7 +1241,7 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        setError(await getResponseErrorMessage(res));
+        setError(await getResponseErrorMessage(res, 'Could not generate an analysis report for this file.'));
         return;
       }
 
@@ -1178,7 +1271,7 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
       });
 
       if (!res.ok) {
-        setError(await getResponseErrorMessage(res));
+        setError(await getResponseErrorMessage(res, 'Could not generate insights for this statement.'));
         return;
       }
 
@@ -1487,7 +1580,7 @@ const QuickAnalysisPage = ({ onImportComplete }) => {
   );
 };
 
-const BudgetsPage = ({ budgets, transactions }) => {
+const BudgetsPage = ({ budgets, transactions, selectedMonth }) => {
   return (
     <section className="flex-1 overflow-y-auto px-6 py-6">
       <div className="max-w-4xl mx-auto">
@@ -1498,7 +1591,7 @@ const BudgetsPage = ({ budgets, transactions }) => {
           </h2>
 
           <p className="text-xs text-[#73737c] mt-1">
-            Track your spending against your limits
+            Track your spending against your limits · {formatMonthLabel(selectedMonth)}
           </p>
         </div>
 
@@ -1515,6 +1608,8 @@ const BudgetsPage = ({ budgets, transactions }) => {
                 .filter(
                   (transaction) =>
                     transaction.type === "expense" &&
+                    typeof transaction.date === "string" &&
+                    transaction.date.startsWith(selectedMonth) &&
                     transaction.category?.toLowerCase() ===
                       budget.category?.toLowerCase()
                 )
@@ -1718,7 +1813,6 @@ export default function App() {
   const [csvLoading, setCsvLoading] = useState(false);
   const [showCsvModal, setShowCsvModal] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonth);
-  const [availableMonths, setAvailableMonths] = useState([getCurrentMonth()]);
   const [metrics, setMetrics] = useState({
     balance: 0,
     income: 0,
@@ -1818,7 +1912,7 @@ const previewCSV = async () => {
     );
 
     if (!res.ok) {
-      alert(await getResponseErrorMessage(res));
+      alert(await getResponseErrorMessage(res, "Could not read the CSV file."));
       return;
     }
 
@@ -1850,11 +1944,12 @@ const importCSV = async () => {
     );
 
     if (!res.ok) {
-      alert(await getResponseErrorMessage(res));
+      alert(await getResponseErrorMessage(res, "Could not import the CSV file."));
       return;
     }
 
     const data = await res.json();
+    const previewRows = csvPreview?.transactions;
 
     await refreshDashboard();
 
@@ -1867,12 +1962,20 @@ const importCSV = async () => {
       return;
     }
 
-    const skippedNote = data.skipped_invalid_date > 0
-      ? ` ${data.skipped_invalid_date} skipped due to invalid or future date.`
-      : "";
-    alert(
-      `${data.imported} transactions imported successfully.${skippedNote}`
-    );
+    const prompted = promptMonthSwitchAfterImport({
+      importedCount: data.imported,
+      previewRows,
+      selectedMonth,
+      onSwitchMonth: setSelectedMonth,
+    });
+    if (!prompted) {
+      const skippedNote = data.skipped_invalid_date > 0
+        ? ` ${data.skipped_invalid_date} skipped due to invalid or future date.`
+        : "";
+      alert(
+        `${data.imported} transactions imported successfully.${skippedNote}`
+      );
+    }
   } catch (error) {
     console.error("CSV import failed:", error);
     alert("Could not import the CSV file.");
@@ -1885,7 +1988,6 @@ const refreshDashboard = async () => {
   await Promise.all([
     loadSummary(),
     loadTransactions(),
-    loadAvailableMonths(),
     loadBudgets(),
     loadGoals(),
   ]);
@@ -1907,7 +2009,7 @@ const handleResetEverything = async () => {
     );
 
     if (!res.ok) {
-      throw new Error(await getResponseErrorMessage(res));
+      throw new Error(await getResponseErrorMessage(res, "Could not reset the financial data."));
     }
 
     // Rotate conversation id, clear chat, and refresh history list
@@ -1940,7 +2042,7 @@ const loadConversations = async () => {
   try {
     const res = await fetch("http://127.0.0.1:8000/conversations");
     if (!res.ok) {
-      alert(await getResponseErrorMessage(res));
+      alert(await getResponseErrorMessage(res, "Could not load conversations."));
       return [];
     }
     const data = await res.json();
@@ -1961,7 +2063,7 @@ const openConversation = async (id, { silentNotFound = false } = {}) => {
     return false;
   }
   if (!res.ok) {
-    alert(await getResponseErrorMessage(res));
+    alert(await getResponseErrorMessage(res, "Could not open conversation."));
     return false;
   }
   const detail = await res.json();
@@ -2002,7 +2104,7 @@ const handleDeleteConversation = async (e, id) => {
       { method: "DELETE" }
     );
     if (!res.ok) {
-      alert(await getResponseErrorMessage(res));
+      alert(await getResponseErrorMessage(res, "Could not delete conversation."));
       return;
     }
     setConversations((prev) => prev.filter((item) => item.id !== id));
@@ -2019,7 +2121,6 @@ const handleDeleteConversation = async (e, id) => {
 
 useEffect(() => {
   loadTransactions();
-  loadAvailableMonths();
   loadBudgets();
   loadGoals();
 
@@ -2115,7 +2216,7 @@ console.log("Transactions:", transactions);
     });
 
     if (!res.ok) {
-      const error = new Error(await getResponseErrorMessage(res));
+      const error = new Error(await getResponseErrorMessage(res, "I couldn't connect to the finance backend. Please make sure the backend is running."));
       error.isHttpError = true;
       throw error;
     }
@@ -2163,7 +2264,8 @@ console.log("Transactions:", transactions);
 };
 
 
-  console.log("showCsvModal:", showCsvModal);
+  const availableMonths = buildAvailableMonths(transactions, selectedMonth);
+
   return (
     <div className="flex h-screen bg-[#f9f9f8] text-[#1a1a1e] font-sans overflow-hidden antialiased">
       <Sidebar
@@ -2253,24 +2355,33 @@ console.log("Transactions:", transactions);
     </>
   )}
       {activeTab === "transactions" && (
-        <TransactionsPage transactions={transactions} 
-        refreshDashboard={refreshDashboard}
-onImportCSV={() => {
-  setShowCsvModal(true);
-}}/>
-        
+        <TransactionsPage
+          transactions={transactions}
+          selectedMonth={selectedMonth}
+          refreshDashboard={refreshDashboard}
+          onImportCSV={() => {
+            setShowCsvModal(true);
+          }}
+        />
       )}
       {activeTab === "budgets" && (
-  <BudgetsPage budgets={budgets}
-  transactions={transactions} />
-)}
+        <BudgetsPage
+          budgets={budgets}
+          transactions={transactions}
+          selectedMonth={selectedMonth}
+        />
+      )}
 {activeTab === "goals" && (
   <GoalsPage goals={goals}
     refreshDashboard={refreshDashboard}
   />
 )}
       {activeTab === "quick-analysis" && (
-        <QuickAnalysisPage onImportComplete={refreshDashboard} />
+        <QuickAnalysisPage
+          onImportComplete={refreshDashboard}
+          selectedMonth={selectedMonth}
+          onSelectMonth={setSelectedMonth}
+        />
       )}
       </main>
       {showCsvModal && (
