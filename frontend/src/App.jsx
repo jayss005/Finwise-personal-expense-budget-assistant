@@ -7,6 +7,7 @@ const getCurrentMonth = () => {
 };
 
 const CONVERSATION_STORAGE_KEY = "finwise_conversation_id";
+const CHATS_COLLAPSED_STORAGE_KEY = "finwise_sidebar_chats_collapsed";
 
 const generateConversationId = () =>
   globalThis.crypto?.randomUUID?.() ?? `finwise-${Date.now()}-${Math.random()}`;
@@ -31,6 +32,24 @@ const writeStoredConversationId = (id) => {
   }
 };
 
+const readChatsExpanded = () => {
+  try {
+    const raw = window.localStorage.getItem(CHATS_COLLAPSED_STORAGE_KEY);
+    if (raw === null) return true;
+    return raw !== "true";
+  } catch {
+    return true;
+  }
+};
+
+const writeChatsExpanded = (expanded) => {
+  try {
+    window.localStorage.setItem(CHATS_COLLAPSED_STORAGE_KEY, String(!expanded));
+  } catch {
+    // Ignore storage errors when localStorage is blocked
+  }
+};
+
 const formatMessageTime = (value) => {
   const date = value ? new Date(value) : new Date();
   if (Number.isNaN(date.getTime())) {
@@ -39,15 +58,43 @@ const formatMessageTime = (value) => {
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 };
 
-const formatHistoryDate = (value) => {
-  const date = value ? new Date(value) : null;
-  if (!date || Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+const groupConversationsByDate = (conversations) => {
+  const groups = [
+    { label: "Today", items: [] },
+    { label: "Yesterday", items: [] },
+    { label: "Previous 7 days", items: [] },
+    { label: "Older", items: [] },
+  ];
+
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const msPerDay = 24 * 60 * 60 * 1000;
+
+  for (const conv of conversations) {
+    const parsed = conv?.updated_at ? new Date(conv.updated_at) : null;
+    if (!parsed || Number.isNaN(parsed.getTime())) {
+      groups[3].items.push(conv);
+      continue;
+    }
+    const itemDayStart = new Date(
+      parsed.getFullYear(),
+      parsed.getMonth(),
+      parsed.getDate()
+    ).getTime();
+    const diffDays = Math.round((todayStart - itemDayStart) / msPerDay);
+
+    if (diffDays <= 0) {
+      groups[0].items.push(conv);
+    } else if (diffDays === 1) {
+      groups[1].items.push(conv);
+    } else if (diffDays <= 7) {
+      groups[2].items.push(conv);
+    } else {
+      groups[3].items.push(conv);
+    }
+  }
+
+  return groups.filter((group) => group.items.length > 0);
 };
 
 const buildUiMessagesFromConversation = (detail) => {
@@ -144,7 +191,58 @@ const IconSparkles = () => (
   </svg>
 );
 
-const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
+const IconChevronDown = ({ className = "w-3.5 h-3.5" }) => (
+  <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M19 9l-7 7-7-7" />
+  </svg>
+);
+
+const IconPlus = () => (
+  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" />
+  </svg>
+);
+
+const IconTrash = () => (
+  <svg
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 16 16"
+    fill="currentColor"
+    className="w-3.5 h-3.5"
+  >
+    <path
+      fillRule="evenodd"
+      d="M5 3.25V4H2.75a.75.75 0 0 0 0 1.5h.3l.815 8.15A1.5 1.5 0 0 0 5.357 15h5.285a1.5 1.5 0 0 0 1.493-1.35l.815-8.15h.3a.75.75 0 0 0 0-1.5H11v-.75A2.25 2.25 0 0 0 8.75 1h-1.5A2.25 2.25 0 0 0 5 3.25Zm2.25-.75a.75.75 0 0 0-.75.75V4h3v-.75a.75.75 0 0 0-.75-.75h-1.5ZM6.05 6a.75.75 0 0 1 .787.713l.275 5.5a.75.75 0 0 1-1.498.075l-.275-5.5A.75.75 0 0 1 6.05 6Zm3.9 0a.75.75 0 0 1 .712.787l-.275 5.5a.75.75 0 0 1-1.498-.075l.275-5.5a.75.75 0 0 1 .786-.711Z"
+      clipRule="evenodd"
+    />
+  </svg>
+);
+
+const Sidebar = ({
+  activeTab,
+  setActiveTab,
+  mobileOpen,
+  setMobileOpen,
+  onReset,
+  conversations,
+  activeConversationId,
+  conversationsLoading,
+  onSelectConversation,
+  onNewChat,
+  onDeleteConversation,
+}) => {
+  const [chatsExpanded, setChatsExpanded] = useState(readChatsExpanded);
+
+  const toggleChatsExpanded = () => {
+    setChatsExpanded((prev) => {
+      const next = !prev;
+      writeChatsExpanded(next);
+      return next;
+    });
+  };
+
+  const groupedConversations = groupConversationsByDate(conversations);
+
   const navItems = [
     { id: 'overview', label: 'Overview', icon: IconOverview },
     { id: 'transactions', label: 'Transactions', icon: IconTransactions },
@@ -156,7 +254,7 @@ const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
   const content = (
     <div className="flex flex-col h-full bg-[#f4f4f2] border-r border-[#e5e5e0] w-56 select-none">
       {/* App Branding Header */}
-      <div className="p-4 border-b border-[#e5e5e0]/70 flex items-center justify-between">
+      <div className="shrink-0 p-4 border-b border-[#e5e5e0]/70 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <div className="w-2 h-2 rounded-full bg-teal-700"></div>
           <div>
@@ -172,7 +270,7 @@ const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
       </div>
 
       {/* Navigation Items */}
-      <nav className="flex-1 py-3 px-2 space-y-0.5">
+      <nav className="shrink-0 py-3 px-2 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -196,8 +294,85 @@ const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
         })}
       </nav>
 
+      {/* Chats Section */}
+      <div className="flex-1 min-h-0 flex flex-col px-2 pb-2 border-t border-[#e5e5e0]/70 pt-2.5">
+        <div className="shrink-0 flex items-center justify-between px-1.5 mb-1.5">
+          <button
+            type="button"
+            onClick={toggleChatsExpanded}
+            aria-expanded={chatsExpanded}
+            className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-[#73737c] hover:text-[#1a1a1e] transition"
+          >
+            <IconChevronDown
+              className={`w-3 h-3 transition-transform ${chatsExpanded ? '' : '-rotate-90'}`}
+            />
+            <span>Chats</span>
+          </button>
+          <button
+            type="button"
+            onClick={onNewChat}
+            aria-label="New chat"
+            title="New chat"
+            className="p-1 rounded text-[#73737c] hover:text-[#1a1a1e] hover:bg-[#e8e8e3] transition"
+          >
+            <IconPlus />
+          </button>
+        </div>
+
+        {chatsExpanded && (
+          <div className="flex-1 min-h-0 max-h-72 overflow-y-auto space-y-2.5 pr-0.5">
+            {conversationsLoading && conversations.length === 0 ? (
+              <div className="px-2 py-1.5 text-[11px] text-[#73737c]">
+                Loading chats...
+              </div>
+            ) : conversations.length === 0 ? (
+              <div className="px-2 py-1.5 text-[11px] text-[#73737c]">
+                No chats yet
+              </div>
+            ) : (
+              groupedConversations.map((group) => (
+                <div key={group.label}>
+                  <div className="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-[#8c8c94]">
+                    {group.label}
+                  </div>
+                  <div className="space-y-0.5">
+                    {group.items.map((conv) => {
+                      const isActive = conv.id === activeConversationId;
+                      return (
+                        <div
+                          key={conv.id}
+                          onClick={() => onSelectConversation(conv.id)}
+                          className={`group flex items-center gap-1.5 px-2 py-1.5 rounded text-xs cursor-pointer transition ${
+                            isActive
+                              ? 'bg-[#e8e8e3] text-[#1a1a1e] font-medium'
+                              : 'text-[#52525b] hover:text-[#1a1a1e] hover:bg-[#eaeae5]/60'
+                          }`}
+                        >
+                          <span className="truncate flex-1 min-w-0">
+                            {conv.title || 'Untitled conversation'}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Delete conversation"
+                            title="Delete conversation"
+                            onClick={(e) => onDeleteConversation(e, conv.id)}
+                            className="shrink-0 p-0.5 rounded text-[#73737c] opacity-35 group-hover:opacity-75 hover:!opacity-100 hover:text-red-600 transition-opacity"
+                          >
+                            <IconTrash />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
       {/* User / Workspace Footer */}
-      <div className="p-3 border-t border-[#e5e5e0]">
+      <div className="shrink-0 p-3 border-t border-[#e5e5e0]">
 
   <button
     type="button"
@@ -232,7 +407,7 @@ const Sidebar = ({ activeTab, setActiveTab, mobileOpen,  onReset, }) => {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 md:hidden flex">
           <div className="fixed inset-0 bg-black/15 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
-          <div className="relative z-10">{content}</div>
+          <div className="relative z-10 h-full">{content}</div>
         </div>
       )}
     </>
@@ -1554,12 +1729,12 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [restoringChat, setRestoringChat] = useState(true);
   const [conversations, setConversations] = useState([]);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const messagesEndRef = useRef(null);
-  const conversationIdRef = useRef(
-    readStoredConversationId() || generateConversationId()
+  const [activeConversationId, setActiveConversationId] = useState(
+    () => readStoredConversationId() || generateConversationId()
   );
+  const conversationIdRef = useRef(activeConversationId);
   const [transactions, setTransactions] = useState([]);
   const [budgets, setBudgets] = useState([]);
   const [goals, setGoals] = useState([]);
@@ -1732,26 +1907,26 @@ const handleResetEverything = async () => {
     );
 
     if (!res.ok) {
-      throw new Error("Reset failed");
+      throw new Error(await getResponseErrorMessage(res));
     }
 
-    // Rotate conversation id, clear chat, and empty history list
+    // Rotate conversation id, clear chat, and refresh history list
     const nextConversationId = generateConversationId();
     conversationIdRef.current = nextConversationId;
+    setActiveConversationId(nextConversationId);
     writeStoredConversationId(nextConversationId);
     setMessages([]);
     setConversations([]);
-    setHistoryOpen(false);
     setLoading(false);
 
-    // Refresh dashboard
-    await refreshDashboard();
+    // Refresh dashboard and conversation list
+    await Promise.all([refreshDashboard(), loadConversations()]);
 
     alert("All financial data has been reset.");
   } catch (error) {
     console.error("Reset failed:", error);
     setLoading(false);
-    alert("Could not reset the financial data.");
+    alert(error?.message || "Could not reset the financial data.");
   }
 };
 
@@ -1791,18 +1966,29 @@ const openConversation = async (id, { silentNotFound = false } = {}) => {
   }
   const detail = await res.json();
   conversationIdRef.current = detail.id;
+  setActiveConversationId(detail.id);
   writeStoredConversationId(detail.id);
   setMessages(buildUiMessagesFromConversation(detail));
-  setHistoryOpen(false);
+  setLoading(false);
   return true;
+};
+
+const handleSelectConversation = async (id) => {
+  setActiveTab("overview");
+  setMobileOpen(false);
+  await openConversation(id);
 };
 
 const startNewChat = () => {
   const nextId = generateConversationId();
   conversationIdRef.current = nextId;
+  setActiveConversationId(nextId);
   writeStoredConversationId(nextId);
   setMessages([]);
-  setHistoryOpen(false);
+  setLoading(false);
+  setActiveTab("overview");
+  setMobileOpen(false);
+  loadConversations();
 };
 
 const handleDeleteConversation = async (e, id) => {
@@ -1822,6 +2008,8 @@ const handleDeleteConversation = async (e, id) => {
     setConversations((prev) => prev.filter((item) => item.id !== id));
     if (conversationIdRef.current === id) {
       startNewChat();
+    } else {
+      await loadConversations();
     }
   } catch (error) {
     console.error("Failed to delete conversation:", error);
@@ -1901,6 +2089,7 @@ console.log("Transactions:", transactions);
     return;
   }
 
+  const sentConversationId = conversationIdRef.current;
   const timestamp = formatMessageTime(new Date().toISOString());
 
   const userMsg = {
@@ -1921,29 +2110,35 @@ console.log("Transactions:", transactions);
       body: JSON.stringify({
         message: userText,
         month: selectedMonth,
-        conversation_id: conversationIdRef.current,
+        conversation_id: sentConversationId,
       }),
     });
 
     if (!res.ok) {
-      throw new Error("Backend error");
+      const error = new Error(await getResponseErrorMessage(res));
+      error.isHttpError = true;
+      throw error;
     }
 
     const data = await res.json();
-    if (data.conversation_id) {
-      conversationIdRef.current = data.conversation_id;
-      writeStoredConversationId(data.conversation_id);
-    }
+    if (conversationIdRef.current === sentConversationId) {
+      if (data.conversation_id) {
+        conversationIdRef.current = data.conversation_id;
+        setActiveConversationId(data.conversation_id);
+        writeStoredConversationId(data.conversation_id);
+      }
 
-    // Add AI response
-    setMessages((prev) => [
-      ...prev,
-      {
-        sender: "assistant",
-        text: data.response,
-        time: formatMessageTime(new Date().toISOString()),
-      },
-    ]);
+      // Add AI response
+      setMessages((prev) => [
+        ...prev,
+        {
+          sender: "assistant",
+          text: data.response,
+          time: formatMessageTime(new Date().toISOString()),
+        },
+      ]);
+      setLoading(false);
+    }
 
     // Refresh dashboard data and conversation history
     await Promise.all([refreshDashboard(), loadConversations()]);
@@ -1951,16 +2146,19 @@ console.log("Transactions:", transactions);
   } catch (err) {
     console.error("Chat request failed:", err);
 
-    setMessages((prev) => [
-      ...prev,
-      {
-        sender: "assistant",
-        text: "I couldn't connect to the finance backend. Please make sure the backend is running.",
-        time: formatMessageTime(new Date().toISOString()),
-      },
-    ]);
-  } finally {
-    setLoading(false);
+    if (conversationIdRef.current === sentConversationId) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          sender: "assistant",
+          text: err?.isHttpError
+            ? err.message
+            : "I couldn't connect to the finance backend. Please make sure the backend is running.",
+          time: formatMessageTime(new Date().toISOString()),
+        },
+      ]);
+      setLoading(false);
+    }
   }
 };
 
@@ -1974,6 +2172,12 @@ console.log("Transactions:", transactions);
         mobileOpen={mobileOpen}
         setMobileOpen={setMobileOpen}
         onReset={handleResetEverything}
+        conversations={conversations}
+        activeConversationId={activeConversationId}
+        conversationsLoading={historyLoading}
+        onSelectConversation={handleSelectConversation}
+        onNewChat={startNewChat}
+        onDeleteConversation={handleDeleteConversation}
       />
 
       <main className="flex-1 flex flex-col h-full overflow-hidden bg-[#f9f9f8]">
@@ -1996,76 +2200,11 @@ console.log("Transactions:", transactions);
               <span className="w-1.5 h-1.5 rounded-full bg-teal-700 ml-auto" />
               <button
                 type="button"
-                onClick={() => {
-                  const next = !historyOpen;
-                  setHistoryOpen(next);
-                  if (next) {
-                    loadConversations();
-                  }
-                }}
-                className="text-xs font-medium text-[#73737c] hover:text-[#1a1a1e] px-2 py-1 rounded-md hover:bg-[#f0f0ec] transition"
-              >
-                History
-              </button>
-              <button
-                type="button"
                 onClick={startNewChat}
                 className="text-xs font-medium text-[#73737c] hover:text-[#1a1a1e] px-2 py-1 rounded-md hover:bg-[#f0f0ec] transition"
               >
                 New chat
               </button>
-
-              {historyOpen && (
-                <div className="absolute right-0 top-9 z-20 w-72 max-h-72 overflow-y-auto rounded-lg border border-[#e5e5e0] bg-white shadow-md p-1.5">
-                  {historyLoading && conversations.length === 0 ? (
-                    <div className="px-2.5 py-2 text-xs text-[#73737c]">Loading history...</div>
-                  ) : conversations.length === 0 ? (
-                    <div className="px-2.5 py-2 text-xs text-[#73737c]">No saved conversations yet.</div>
-                  ) : (
-                    conversations.map((conv) => {
-                      const isActive = conv.id === conversationIdRef.current;
-                      return (
-                        <div
-                          key={conv.id}
-                          onClick={() => openConversation(conv.id)}
-                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md cursor-pointer text-xs transition ${
-                            isActive ? "bg-[#f0f0ec] font-medium" : "hover:bg-[#f7f7f5]"
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-[#1a1a1e]">
-                              {conv.title || "Untitled conversation"}
-                            </div>
-                            <div className="text-[11px] text-[#73737c]">
-                              {formatHistoryDate(conv.updated_at)}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            aria-label="Delete conversation"
-                            title="Delete conversation"
-                            onClick={(e) => handleDeleteConversation(e, conv.id)}
-                            className="shrink-0 text-[#73737c] hover:text-red-600 p-1 rounded hover:bg-[#e5e5e0]/60 transition"
-                          >
-                            <svg
-                              xmlns="http://www.w3.org/2000/svg"
-                              viewBox="0 0 16 16"
-                              fill="currentColor"
-                              className="w-3.5 h-3.5"
-                            >
-                              <path
-                                fillRule="evenodd"
-                                d="M5 3.25V4H2.75a.75.75 0 0 0 0 1.5h.3l.815 8.15A1.5 1.5 0 0 0 5.357 15h5.285a1.5 1.5 0 0 0 1.493-1.35l.815-8.15h.3a.75.75 0 0 0 0-1.5H11v-.75A2.25 2.25 0 0 0 8.75 1h-1.5A2.25 2.25 0 0 0 5 3.25Zm2.25-.75a.75.75 0 0 0-.75.75V4h3v-.75a.75.75 0 0 0-.75-.75h-1.5ZM6.05 6a.75.75 0 0 1 .787.713l.275 5.5a.75.75 0 0 1-1.498.075l-.275-5.5A.75.75 0 0 1 6.05 6Zm3.9 0a.75.75 0 0 1 .712.787l-.275 5.5a.75.75 0 0 1-1.498-.075l.275-5.5a.75.75 0 0 1 .786-.711Z"
-                                clipRule="evenodd"
-                              />
-                            </svg>
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              )}
             </div>
 
             {restoringChat ? (
