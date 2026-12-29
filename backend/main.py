@@ -43,6 +43,19 @@ from quick_analysis import build_quick_report, build_fallback_insights
 from crew import run_analyzer
 from config import get_llm
 from database.db import init_db
+import database.recurring as recurring_db
+from database.recurring import (
+    DuplicateRecurringRule,
+    add_recurring_rule,
+    delete_recurring_rule,
+    end_recurring_rule,
+    ensure_recurring_posted,
+    get_recurring_overview,
+    get_recurring_rule,
+    pause_recurring_rule,
+    resume_recurring_rule,
+    update_recurring_rule,
+)
 from database.operations import (
     add_transaction,
     add_transactions,
@@ -121,6 +134,17 @@ def _log_step_failure(step: str, exc: BaseException, started_at: float) -> None:
         file_name,
         line_no,
     )
+
+
+def _safe_ensure_recurring_posted() -> None:
+    started_at = time.perf_counter()
+    try:
+        ensure_recurring_posted()
+    except Exception as exc:
+        _log_step_failure("recurring_catchup", exc, started_at)
+
+
+_safe_ensure_recurring_posted()
 
 # Pending workflows are scoped to one browser conversation rather than shared
 # by every visitor to the API. They are intentionally short lived and are never
@@ -240,6 +264,27 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2_000)
     month: str = None
     conversation_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class RecurringRuleCreatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str
+    amount: float
+    type: str
+    category: str | None = None
+    frequency: str
+    start_date: str | None = None
+    end_date: str | None = None
+    is_variable: bool = False
+
+
+class RecurringRuleUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount: float | None = None
+    category: str | None = None
+    end_date: str | None = None
 
 
 def transaction_needs_description(transaction):
@@ -1619,14 +1664,17 @@ def handle_plan_response(message, plan, conversation_id=None):
 
 @app.get("/summary")
 def summary(month: str = None):
+    _safe_ensure_recurring_posted()
     return get_financial_summary(month)
 
 @app.get("/transactions")
 def transactions():
+    _safe_ensure_recurring_posted()
     return get_transactions()
 
 @app.get("/available-months")
 def available_months():
+    _safe_ensure_recurring_posted()
     return get_available_months()
 
 @app.delete("/transactions/{transaction_id}")
@@ -1665,11 +1713,106 @@ def update_transaction_api(transaction_id: int, data: TransactionUpdatePayload):
 
 @app.get("/budgets")
 def budgets():
+    _safe_ensure_recurring_posted()
     return get_budgets()
 
 @app.get("/goals")
 def goals():
     return get_goals()
+
+
+@app.get("/recurring")
+def recurring_overview():
+    _safe_ensure_recurring_posted()
+    return get_recurring_overview()
+
+
+@app.post("/recurring", status_code=201)
+def create_recurring_rule_api(data: RecurringRuleCreatePayload):
+    start_date = data.start_date if data.start_date is not None else recurring_db.today_ist()
+    try:
+        rule_id = add_recurring_rule(
+            description=data.description,
+            amount=data.amount,
+            type=data.type,
+            category=data.category,
+            frequency=data.frequency,
+            start_date=start_date,
+            end_date=data.end_date,
+            is_variable=data.is_variable,
+        )
+    except DuplicateRecurringRule as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    _safe_ensure_recurring_posted()
+    return get_recurring_rule(rule_id)
+
+
+@app.patch("/recurring/{rule_id}")
+def update_recurring_rule_api(rule_id: int, data: RecurringRuleUpdatePayload):
+    try:
+        updated = update_recurring_rule(
+            rule_id,
+            amount=data.amount,
+            category=data.category,
+            end_date=data.end_date,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Recurring rule not found.")
+
+    return get_recurring_rule(rule_id)
+
+
+@app.post("/recurring/{rule_id}/pause")
+def pause_recurring_rule_api(rule_id: int):
+    try:
+        updated = pause_recurring_rule(rule_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Recurring rule not found.")
+
+    return get_recurring_rule(rule_id)
+
+
+@app.post("/recurring/{rule_id}/resume")
+def resume_recurring_rule_api(rule_id: int):
+    try:
+        updated = resume_recurring_rule(rule_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Recurring rule not found.")
+
+    return get_recurring_rule(rule_id)
+
+
+@app.post("/recurring/{rule_id}/end")
+def end_recurring_rule_api(rule_id: int):
+    try:
+        updated = end_recurring_rule(rule_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Recurring rule not found.")
+
+    return get_recurring_rule(rule_id)
+
+
+@app.delete("/recurring/{rule_id}")
+def delete_recurring_rule_api(rule_id: int):
+    if not delete_recurring_rule(rule_id):
+        raise HTTPException(status_code=404, detail="Recurring rule not found.")
+
+    return {"response": "Recurring rule deleted successfully."}
 
 @app.post("/preview-csv")
 async def preview_csv_api(file: UploadFile = File(...)):
@@ -2225,6 +2368,7 @@ def delete_conversation_api(conversation_id: str):
 
 @app.post("/chat")
 def chat(request: ChatRequest):
+    _safe_ensure_recurring_posted()
     conversation_id = request.conversation_id or str(uuid4())
     active_workflow = pending_workflows.get(conversation_id)
 
@@ -2311,6 +2455,95 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
         (time.perf_counter() - request_started_at) * 1000.0,
     )
     return response
+
+
+def _format_recurring_due_date(date_str: str) -> str:
+    due_d = date.fromisoformat(date_str)
+    return f"{due_d.day} {due_d.strftime('%b %Y')}"
+
+
+def _format_recurring_item_line(item: dict[str, Any]) -> str:
+    desc = item["description"]
+    amt = format_amount(item["amount_per_period"])
+    freq = item["frequency"]
+    monthly_eq = format_amount(item["monthly_equivalent"])
+    yearly = format_amount(item["yearly_cost"])
+    if freq == "weekly":
+        period_text = f"{amt} weekly (about {monthly_eq} a month, {yearly} a year)"
+    elif freq == "yearly":
+        period_text = f"{amt} yearly (about {monthly_eq} a month)"
+    else:
+        period_text = f"{amt} monthly ({yearly} a year)"
+
+    if item["status"] == "paused":
+        return f"• {desc}: {period_text}"
+    due_text = _format_recurring_due_date(item["next_due_date"])
+    return f"• {desc}: {period_text}. Next due {due_text}."
+
+
+def _format_recurring_chat_reply(overview: dict[str, Any]) -> str:
+    items = overview.get("items", [])
+    if not items:
+        return (
+            "You have no recurring payments set up yet. "
+            "Tell me something like: I pay 999 for Netflix every month."
+        )
+
+    totals = overview["totals"]
+    active_expenses = [
+        item for item in items if item["type"] == "expense" and item["status"] == "active"
+    ]
+    active_income = [
+        item for item in items if item["type"] == "income" and item["status"] == "active"
+    ]
+    active_saving = [
+        item for item in items if item["type"] == "saving" and item["status"] == "active"
+    ]
+    paused_items = [item for item in items if item["status"] == "paused"]
+
+    sections: list[str] = []
+
+    if active_expenses:
+        count = totals["count"]
+        noun = "expense" if count == 1 else "expenses"
+        lines = [f"You have {count} recurring {noun}."]
+        lines.extend(_format_recurring_item_line(item) for item in active_expenses)
+        lines.append(
+            f"Monthly total: {format_amount(totals['total_monthly_equivalent'])}. "
+            f"Yearly total: {format_amount(totals['total_yearly_cost'])}. "
+            f"Still to pay this year: {format_amount(totals['total_remaining_this_year_cost'])}."
+        )
+        sections.append("\n".join(lines))
+
+    if active_income:
+        inc = totals["income"]
+        lines = ["Recurring income:"]
+        lines.extend(_format_recurring_item_line(item) for item in active_income)
+        lines.append(
+            f"Monthly total: {format_amount(inc['total_monthly_equivalent'])}. "
+            f"Yearly total: {format_amount(inc['total_yearly_cost'])}."
+        )
+        sections.append("\n".join(lines))
+
+    if active_saving:
+        sav = totals["saving"]
+        lines = ["Recurring savings:"]
+        lines.extend(_format_recurring_item_line(item) for item in active_saving)
+        lines.append(
+            f"Monthly total: {format_amount(sav['total_monthly_equivalent'])}. "
+            f"Yearly total: {format_amount(sav['total_yearly_cost'])}."
+        )
+        sections.append("\n".join(lines))
+
+    if paused_items:
+        lines = ["Paused (not counted):"]
+        lines.extend(_format_recurring_item_line(item) for item in paused_items)
+        sections.append("\n".join(lines))
+
+    reply = "\n\n".join(sections)
+    if totals.get("includes_variable_estimate"):
+        reply += "\n\nVariable bills are counted at their last amount."
+    return reply
 
 
 def _dispatch_chat_intent(
@@ -2648,13 +2881,11 @@ def _dispatch_chat_intent(
 
     # ANALYSIS
     if intent == "recurring":
-        plan = calculate_plan("recurring", month=request.month)
-
-        return handle_plan_response(
-            request.message,
-            plan,
-            conversation_id=conversation_id,
-        )
+        overview = get_recurring_overview()
+        return {
+            "response": _format_recurring_chat_reply(overview),
+            "conversation_id": conversation_id,
+        }
 
     if intent == "goals":
         plan = calculate_plan("goals", month=request.month)

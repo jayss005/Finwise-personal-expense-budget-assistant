@@ -442,6 +442,7 @@ class RecurringRulesTests(unittest.TestCase):
         self.assertEqual(totals["total_monthly_equivalent"], 1533.33)
         self.assertEqual(totals["total_yearly_cost"], 18400.0)
         self.assertEqual(totals["total_remaining_this_year_cost"], 3700.0)
+        self.assertFalse(totals["includes_variable_estimate"])
 
         self.assertEqual(totals["income"]["count"], 1)
         self.assertEqual(totals["income"]["total_monthly_equivalent"], 50000.0)
@@ -449,6 +450,47 @@ class RecurringRulesTests(unittest.TestCase):
         # Nov 1 and Dec 1 -> 100000.0
         self.assertEqual(totals["income"]["total_remaining_this_year_cost"], 100000.0)
         self.assertEqual(totals["saving"]["count"], 0)
+
+    def test_get_recurring_overview_excludes_paused_from_totals_and_tracks_variable(self) -> None:
+        with patch.object(recurring_module, "today_ist", return_value=date(2026, 1, 1)):
+            add_recurring_rule("Netflix", 500, "expense", "Entertainment", "monthly", "2026-11-01")
+            paused_id = add_recurring_rule(
+                "Electricity",
+                2000,
+                "expense",
+                "Utilities",
+                "monthly",
+                "2026-11-01",
+                is_variable=True,
+            )
+            pause_recurring_rule(paused_id)
+
+        overview = get_recurring_overview(today=date(2026, 10, 1))
+        items_by_desc = {item["description"]: item for item in overview["items"]}
+        self.assertIn("Netflix", items_by_desc)
+        self.assertIn("Electricity", items_by_desc)
+        self.assertEqual(items_by_desc["Electricity"]["status"], "paused")
+
+        totals = overview["totals"]
+        self.assertEqual(totals["count"], 1)
+        self.assertEqual(totals["total_monthly_equivalent"], 500.0)
+        self.assertEqual(totals["total_yearly_cost"], 6000.0)
+        self.assertEqual(totals["total_remaining_this_year_cost"], 1000.0)
+        self.assertFalse(totals["includes_variable_estimate"])
+
+        with patch.object(recurring_module, "today_ist", return_value=date(2026, 1, 1)):
+            add_recurring_rule(
+                "Water",
+                300,
+                "expense",
+                "Utilities",
+                "monthly",
+                "2026-11-01",
+                is_variable=True,
+            )
+
+        overview_with_var = get_recurring_overview(today=date(2026, 10, 1))
+        self.assertTrue(overview_with_var["totals"]["includes_variable_estimate"])
 
 
 if __name__ == "__main__":

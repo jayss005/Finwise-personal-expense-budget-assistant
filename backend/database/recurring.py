@@ -206,6 +206,25 @@ def _row_to_rule_dict(row: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
+def get_recurring_rule(rule_id: int) -> dict[str, Any] | None:
+    """Return a single recurring rule by id, or None if not found."""
+    db = get_db()
+    try:
+        row = db.execute(
+            """
+            SELECT id, description, normalized_description, amount, type, category,
+                   frequency, anchor_day, start_date, end_date, next_due_date,
+                   status, is_variable, created_at
+            FROM recurring_rules
+            WHERE id = ?
+            """,
+            (rule_id,),
+        ).fetchone()
+        return _row_to_rule_dict(row) if row is not None else None
+    finally:
+        db.close()
+
+
 def get_recurring_rules(status: str | None = None) -> list[dict[str, Any]]:
     """Return recurring rules, optionally filtered by status."""
     if status is not None and status not in ALLOWED_STATUSES:
@@ -432,6 +451,30 @@ def delete_recurring_rule(rule_id: int) -> bool:
         db.close()
 
 
+def ensure_recurring_posted(today: date | str | None = None) -> int:
+    """Run one cheap SELECT to check if any active non-variable rule is due, and materialize if so."""
+    today_d = _coerce_today(today)
+    today_str = today_d.isoformat()
+
+    db = get_db()
+    try:
+        row = db.execute(
+            """
+            SELECT 1 FROM recurring_rules
+            WHERE status = 'active' AND is_variable = 0 AND next_due_date <= ?
+            LIMIT 1
+            """,
+            (today_str,),
+        ).fetchone()
+    finally:
+        db.close()
+
+    if row is None:
+        return 0
+
+    return materialize_due_recurring(today=today_d)
+
+
 def materialize_due_recurring(
     today: date | str | None = None,
     max_per_rule: int = 24,
@@ -566,6 +609,7 @@ def get_recurring_overview(today: date | str | None = None) -> dict[str, Any]:
         "income": _empty_totals_bucket(),
         "saving": _empty_totals_bucket(),
     }
+    includes_variable_estimate = False
 
     for (
         rule_id,
@@ -612,17 +656,20 @@ def get_recurring_overview(today: date | str | None = None) -> dict[str, Any]:
             }
         )
 
-        bucket = buckets[rule_type]
-        bucket["count"] += 1
-        bucket["total_monthly_equivalent"] = round(
-            bucket["total_monthly_equivalent"] + monthly_eq, 2
-        )
-        bucket["total_yearly_cost"] = round(
-            bucket["total_yearly_cost"] + yearly_cost, 2
-        )
-        bucket["total_remaining_this_year_cost"] = round(
-            bucket["total_remaining_this_year_cost"] + remaining_cost, 2
-        )
+        if status == "active":
+            if is_variable:
+                includes_variable_estimate = True
+            bucket = buckets[rule_type]
+            bucket["count"] += 1
+            bucket["total_monthly_equivalent"] = round(
+                bucket["total_monthly_equivalent"] + monthly_eq, 2
+            )
+            bucket["total_yearly_cost"] = round(
+                bucket["total_yearly_cost"] + yearly_cost, 2
+            )
+            bucket["total_remaining_this_year_cost"] = round(
+                bucket["total_remaining_this_year_cost"] + remaining_cost, 2
+            )
 
     expense_totals = buckets["expense"]
     totals = {
@@ -630,6 +677,7 @@ def get_recurring_overview(today: date | str | None = None) -> dict[str, Any]:
         "total_monthly_equivalent": expense_totals["total_monthly_equivalent"],
         "total_yearly_cost": expense_totals["total_yearly_cost"],
         "total_remaining_this_year_cost": expense_totals["total_remaining_this_year_cost"],
+        "includes_variable_estimate": includes_variable_estimate,
         "income": buckets["income"],
         "saving": buckets["saving"],
     }
