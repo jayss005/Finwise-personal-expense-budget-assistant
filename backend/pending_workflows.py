@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 WorkflowKind = Literal[
+    "transaction_amount",
     "transaction_date",
     "transaction_description",
     "transaction_duplicate",

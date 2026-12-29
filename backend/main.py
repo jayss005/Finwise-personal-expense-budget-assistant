@@ -132,7 +132,7 @@ class TransactionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     description: str | None = Field(default=None, max_length=300)
-    amount: float
+    amount: float | None = None
     type: Literal["income", "expense", "transfer", "refund", "saving"]
     category: str | None = None
     frequency: Literal["one_time", "recurring", "variable_recurring", "emi"] = "one_time"
@@ -281,6 +281,27 @@ def missing_description_question(transaction):
 
     return f"Please provide a description for this {amount} transaction."
 
+
+def _transaction_label_for_prompt(transaction: dict[str, Any]) -> str | None:
+    for key in ("description", "category"):
+        value = transaction.get(key)
+        if value and str(value).strip().lower() not in {"none", "null", "unknown"}:
+            return str(value).strip()
+    return None
+
+
+def missing_amount_question(transaction: dict[str, Any]) -> str:
+    label = _transaction_label_for_prompt(transaction)
+    if not label:
+        return "How much was it?"
+
+    transaction_type = transaction.get("type")
+    if transaction_type == "expense":
+        return f"How much did you spend on {label}?"
+    if transaction_type == "income":
+        return f"How much did you receive for {label}?"
+    return f"How much was the {label}?"
+
 def parse_agent_json(result):
     text = str(result).strip()
 
@@ -374,8 +395,10 @@ def _advance_transaction_workflow(
     prefix_text: str = "",
     transactions_added: int | None = None,
     pending_invalid_dates: list[dict[str, Any]] | None = None,
+    pending_missing_amounts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     remaining_invalid_dates = list(pending_invalid_dates or [])
+    remaining_missing_amounts = list(pending_missing_amounts or [])
     if pending_duplicates:
         pending_workflows.save(
             conversation_id,
@@ -388,6 +411,7 @@ def _advance_transaction_workflow(
                     "remaining_transactions": remaining_descriptions,
                     "pending_duplicates": pending_duplicates[1:],
                     "pending_invalid_dates": remaining_invalid_dates,
+                    "pending_missing_amounts": remaining_missing_amounts,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["confirmation"],
@@ -396,6 +420,33 @@ def _advance_transaction_workflow(
         payload: dict[str, Any] = {
             "response": f"{prefix_text}{duplicate_confirmation_question(pending_duplicates[0])}",
             "pending_workflow": "transaction_duplicate",
+            "conversation_id": conversation_id,
+        }
+        if transactions_added:
+            payload["transactions_added"] = transactions_added
+        return payload
+
+    if remaining_missing_amounts:
+        pending_workflows.save(
+            conversation_id,
+            PendingWorkflow(
+                kind="transaction_amount",
+                original_message=original_message,
+                month=month,
+                slots={
+                    "transaction": remaining_missing_amounts[0],
+                    "remaining_transactions": remaining_descriptions,
+                    "pending_duplicates": pending_duplicates,
+                    "pending_invalid_dates": remaining_invalid_dates,
+                    "pending_missing_amounts": remaining_missing_amounts[1:],
+                    "has_saved_transactions": has_saved,
+                },
+                missing_fields=["amount"],
+            ),
+        )
+        payload = {
+            "response": f"{prefix_text}{missing_amount_question(remaining_missing_amounts[0])}",
+            "pending_workflow": "transaction_amount",
             "conversation_id": conversation_id,
         }
         if transactions_added:
@@ -414,6 +465,7 @@ def _advance_transaction_workflow(
                     "remaining_transactions": remaining_descriptions[1:],
                     "pending_duplicates": pending_duplicates,
                     "pending_invalid_dates": remaining_invalid_dates,
+                    "pending_missing_amounts": remaining_missing_amounts,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["description"],
@@ -441,6 +493,7 @@ def _advance_transaction_workflow(
                     "remaining_transactions": remaining_descriptions,
                     "pending_duplicates": pending_duplicates,
                     "pending_invalid_dates": remaining_invalid_dates[1:],
+                    "pending_missing_amounts": remaining_missing_amounts,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["date"],
@@ -778,6 +831,7 @@ def save_goal_or_prompt_name(
 
 
 _DROPPABLE_AMOUNT_WORKFLOW_KINDS = frozenset({
+    "transaction_amount",
     "affordability_amount",
     "what_if_amount",
     "budget_amount",
@@ -850,17 +904,20 @@ def classify_pending_reply(
 
 
 def _format_unsaved_transaction_item(item: dict[str, Any]) -> str:
-    amount_text = format_amount(item.get("amount", 0))
+    amount = item.get("amount")
     description = (item.get("description") or "").strip()
+    tx_type = (item.get("type") or "transaction").strip()
+    if amount is None:
+        return description or (item.get("category") or "").strip() or tx_type
+    amount_text = format_amount(amount)
     if description:
         return f"{amount_text} {description}"
-    tx_type = (item.get("type") or "transaction").strip()
     return f"{amount_text} {tx_type}"
 
 
 def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
     """Build a short notice describing the pending workflow that was dropped."""
-    if workflow.kind in {"transaction_date", "transaction_description", "transaction_duplicate"}:
+    if workflow.kind in {"transaction_amount", "transaction_date", "transaction_description", "transaction_duplicate"}:
         unsaved_items: list[dict[str, Any]] = []
         current_tx = workflow.slots.get("transaction")
         if isinstance(current_tx, dict):
@@ -872,6 +929,9 @@ def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
             if isinstance(item, dict):
                 unsaved_items.append(item)
         for item in workflow.slots.get("pending_invalid_dates") or []:
+            if isinstance(item, dict):
+                unsaved_items.append(item)
+        for item in workflow.slots.get("pending_missing_amounts") or []:
             if isinstance(item, dict):
                 unsaved_items.append(item)
         unsaved_text = ", ".join(
@@ -923,7 +983,7 @@ def handle_pending_workflow(
 
     if is_cancel_message(cleaned_reply):
         pending_workflows.clear(conversation_id)
-        if workflow.kind in {"transaction_date", "transaction_description", "transaction_duplicate"}:
+        if workflow.kind in {"transaction_amount", "transaction_date", "transaction_description", "transaction_duplicate"}:
             if workflow.slots.get("has_saved_transactions"):
                 msg = (
                     "Okay, I dropped the remaining unsaved items. "
@@ -942,11 +1002,85 @@ def handle_pending_workflow(
             "conversation_id": conversation_id,
         }
 
+    if workflow.kind == "transaction_amount":
+        transaction = dict(workflow.slots["transaction"])
+        remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
+        pending_dups = list(workflow.slots.get("pending_duplicates") or [])
+        remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
+        remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
+        has_saved = bool(workflow.slots.get("has_saved_transactions"))
+
+        amount = parse_money_amount(cleaned_reply)
+        if amount is None:
+            return {
+                "response": f"{missing_amount_question(transaction)} For example: 250 or 1.5k.",
+                "pending_workflow": "transaction_amount",
+                "conversation_id": conversation_id,
+            }
+
+        transaction["amount"] = amount
+        if transaction_needs_description(transaction):
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                [transaction, *remaining_desc],
+                pending_dups,
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
+            )
+
+        raw_date = transaction.get("date")
+        if raw_date is not None and str(raw_date).strip() != "":
+            normalized_date, date_error = validate_chat_transaction_date(raw_date)
+            if date_error:
+                return _advance_transaction_workflow(
+                    conversation_id,
+                    workflow.original_message,
+                    workflow.month,
+                    remaining_desc,
+                    pending_dups,
+                    has_saved=has_saved,
+                    pending_invalid_dates=[transaction, *remaining_invalid_dates],
+                    pending_missing_amounts=remaining_missing_amounts,
+                )
+            transaction["date"] = normalized_date
+
+        prepare_transaction(transaction)
+        existing_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
+        if _transaction_duplicate_key(transaction) in existing_keys:
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining_desc,
+                [transaction, *pending_dups],
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
+            )
+
+        add_transaction(transaction)
+        return _advance_transaction_workflow(
+            conversation_id,
+            workflow.original_message,
+            workflow.month,
+            remaining_desc,
+            pending_dups,
+            has_saved=True,
+            prefix_text=f"{transaction_response(transaction)} ",
+            transactions_added=1,
+            pending_invalid_dates=remaining_invalid_dates,
+            pending_missing_amounts=remaining_missing_amounts,
+        )
+
     if workflow.kind == "transaction_date":
         transaction = dict(workflow.slots["transaction"])
         remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
         remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
+        remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
 
         normalized_date, date_error = validate_chat_transaction_date(cleaned_reply)
@@ -967,6 +1101,7 @@ def handle_pending_workflow(
                 pending_dups,
                 has_saved=has_saved,
                 pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
             )
 
         prepare_transaction(transaction)
@@ -980,6 +1115,7 @@ def handle_pending_workflow(
                 [transaction, *pending_dups],
                 has_saved=has_saved,
                 pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
             )
 
         add_transaction(transaction)
@@ -993,6 +1129,7 @@ def handle_pending_workflow(
             prefix_text=f"{transaction_response(transaction)} ",
             transactions_added=1,
             pending_invalid_dates=remaining_invalid_dates,
+            pending_missing_amounts=remaining_missing_amounts,
         )
 
     if workflow.kind == "transaction_duplicate":
@@ -1000,6 +1137,7 @@ def handle_pending_workflow(
         remaining_desc = list(workflow.slots.get("remaining_transactions") or [])
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
         remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
+        remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
         normalized = cleaned_reply.rstrip(".!").strip().lower()
 
@@ -1015,6 +1153,7 @@ def handle_pending_workflow(
                 prefix_text=f"{transaction_response(transaction)} ",
                 transactions_added=1,
                 pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
             )
 
         if normalized == "no":
@@ -1027,6 +1166,7 @@ def handle_pending_workflow(
                 has_saved=has_saved,
                 prefix_text="Skipped duplicate transaction. ",
                 pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
             )
 
         return {
@@ -1043,6 +1183,7 @@ def handle_pending_workflow(
         remaining = list(workflow.slots.get("remaining_transactions") or [])
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
         remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
+        remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
         if not cleaned_reply:
             return {
@@ -1067,6 +1208,7 @@ def handle_pending_workflow(
                         "remaining_transactions": remaining,
                         "pending_duplicates": pending_dups,
                         "pending_invalid_dates": remaining_invalid_dates,
+                        "pending_missing_amounts": remaining_missing_amounts,
                         "has_saved_transactions": has_saved,
                     },
                     missing_fields=["confirmation"],
@@ -1089,6 +1231,7 @@ def handle_pending_workflow(
             prefix_text=f"{transaction_response(transaction)} ",
             transactions_added=1,
             pending_invalid_dates=remaining_invalid_dates,
+            pending_missing_amounts=remaining_missing_amounts,
         )
 
     if workflow.kind in {"affordability_amount", "what_if_amount"}:
@@ -2204,11 +2347,15 @@ def _dispatch_chat_intent(
         complete_transactions = []
         incomplete_transactions = []
         invalid_date_transactions = []
+        missing_amount_transactions = []
         for transaction in transactions:
             apply_explicit_income_description(
                 transaction,
                 request.message
             )
+            if transaction.get("amount") is None:
+                missing_amount_transactions.append(transaction)
+                continue
             raw_date = transaction.get("date")
             if raw_date is not None and str(raw_date).strip() != "":
                 normalized_date, date_error = validate_chat_transaction_date(raw_date)
@@ -2236,7 +2383,7 @@ def _dispatch_chat_intent(
         if non_duplicates:
             add_transactions(non_duplicates)
 
-        if invalid_date_transactions or incomplete_transactions or duplicate_transactions:
+        if missing_amount_transactions or invalid_date_transactions or incomplete_transactions or duplicate_transactions:
             prefix = ""
             if non_duplicates:
                 saved_parts = ", ".join(
@@ -2254,6 +2401,7 @@ def _dispatch_chat_intent(
                 prefix_text=prefix,
                 transactions_added=len(non_duplicates) or None,
                 pending_invalid_dates=invalid_date_transactions,
+                pending_missing_amounts=missing_amount_transactions,
             )
 
         added_transactions = non_duplicates
