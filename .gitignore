@@ -34,3 +34,5 @@ Thumbs.db
 # Local test data
 backend/bank_test.csv
 backend/test_transactions.csv
+
+*.bak

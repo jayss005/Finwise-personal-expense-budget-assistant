@@ -185,7 +185,7 @@ class ChatWorkflowTests(unittest.TestCase):
         conn.close()
         self.assertEqual(
             tables - {"sqlite_sequence"},
-            {"transactions", "budgets", "goals", "conversations", "chat_messages"},
+            {"transactions", "budgets", "goals", "conversations", "chat_messages", "recurring_rules"},
         )
 
     def test_price_followup_completes_affordability_and_adds_zero_transactions(self) -> None:

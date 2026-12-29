@@ -31,6 +31,7 @@ from database.operations import (  # noqa: E402
     update_goal_progress,
     update_transaction,
 )
+from date_utils import today_ist  # noqa: E402
 
 
 class GoalContributionTests(unittest.TestCase):
@@ -409,6 +410,17 @@ class GoalContributionTests(unittest.TestCase):
         )
 
         update_goal_progress(goal_id, 3000)
+        from database.recurring import add_recurring_rule
+
+        add_recurring_rule(
+            "Internet",
+            999,
+            "expense",
+            "Utilities",
+            "monthly",
+            str(today_ist()),
+        )
         reset_all_data()
         self.assertEqual(self._raw_query("SELECT id FROM transactions"), [])
         self.assertEqual(self._raw_query("SELECT id FROM goals"), [])
+        self.assertEqual(self._raw_query("SELECT id FROM recurring_rules"), [])

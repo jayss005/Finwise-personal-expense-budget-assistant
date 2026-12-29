@@ -624,6 +624,7 @@ def reset_all_data():
         db.execute("DELETE FROM transactions")
         db.execute("DELETE FROM budgets")
         db.execute("DELETE FROM goals")
+        db.execute("DELETE FROM recurring_rules")
         db.execute("DELETE FROM chat_messages")
         db.execute("DELETE FROM conversations")
         db.commit()

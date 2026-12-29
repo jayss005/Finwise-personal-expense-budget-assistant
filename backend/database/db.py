@@ -23,7 +23,8 @@ def init_db():
             installment_amount REAL,
             installments_total INTEGER,
             installments_paid INTEGER DEFAULT 0,
-            goal_id INTEGER
+            goal_id INTEGER,
+            rule_id INTEGER
         )
     """)
 
@@ -33,6 +34,14 @@ def init_db():
     ]
     if "goal_id" not in tx_columns:
         db.execute("ALTER TABLE transactions ADD COLUMN goal_id INTEGER")
+    if "rule_id" not in tx_columns:
+        db.execute("ALTER TABLE transactions ADD COLUMN rule_id INTEGER")
+
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_rule_date_unique
+        ON transactions (rule_id, date)
+        WHERE rule_id IS NOT NULL
+    """)
 
     db.execute("""
         CREATE TABLE IF NOT EXISTS budgets (
@@ -117,6 +126,31 @@ def init_db():
     db.execute("""
         CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_id_id
         ON chat_messages (conversation_id, id)
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS recurring_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            description TEXT NOT NULL,
+            normalized_description TEXT NOT NULL,
+            amount REAL NOT NULL CHECK (amount > 0),
+            type TEXT NOT NULL CHECK (type IN ('expense','income','saving')),
+            category TEXT,
+            frequency TEXT NOT NULL CHECK (frequency IN ('weekly','monthly','yearly')),
+            anchor_day INTEGER NOT NULL,
+            start_date TEXT NOT NULL,
+            end_date TEXT,
+            next_due_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','ended')),
+            is_variable INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recurring_rules_active_unique
+        ON recurring_rules (normalized_description, frequency, type)
+        WHERE status != 'ended'
     """)
 
     db.commit()
