@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from "react-markdown";
+import RecurringPage from "./RecurringPage";
+
+const API_BASE = "http://127.0.0.1:8000";
 
 const getCurrentMonth = () => {
   const today = new Date();
@@ -235,6 +238,12 @@ const IconQuickAnalysis = () => (
   </svg>
 );
 
+const IconRecurring = () => (
+  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+  </svg>
+);
+
 const IconSend = () => (
   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 10l7-7m0 0l7 7m-7-7v18" />
@@ -316,6 +325,7 @@ const Sidebar = ({
     { id: 'transactions', label: 'Transactions', icon: IconTransactions },
     { id: 'budgets', label: 'Budgets', icon: IconBudgets },
     { id: 'goals', label: 'Goals', icon: IconGoals },
+    { id: 'recurring', label: 'Recurring', icon: IconRecurring },
     { id: 'quick-analysis', label: 'Quick Analysis', icon: IconQuickAnalysis },
   ];
 
@@ -2376,6 +2386,12 @@ console.log("Transactions:", transactions);
     refreshDashboard={refreshDashboard}
   />
 )}
+      {activeTab === "recurring" && (
+        <RecurringPage
+          apiBase={API_BASE}
+          refreshDashboard={refreshDashboard}
+        />
+      )}
       {activeTab === "quick-analysis" && (
         <QuickAnalysisPage
           onImportComplete={refreshDashboard}

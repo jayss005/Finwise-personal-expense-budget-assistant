@@ -11,6 +11,7 @@ WorkflowKind = Literal[
     "transaction_date",
     "transaction_description",
     "transaction_duplicate",
+    "recurring_rule_confirm",
     "affordability_amount",
     "what_if_amount",
     "budget_amount",

@@ -52,11 +52,14 @@ from database.recurring import (
     ensure_recurring_posted,
     get_recurring_overview,
     get_recurring_rule,
+    get_recurring_rules,
     pause_recurring_rule,
     resume_recurring_rule,
     update_recurring_rule,
 )
 from database.operations import (
+    clean_goal_name,
+    normalize_goal_name,
     add_transaction,
     add_transactions,
     add_budget,
@@ -430,6 +433,127 @@ def duplicate_confirmation_question(transaction: dict[str, Any]) -> str:
     )
 
 
+_WEEKLY_PERIOD_RE = re.compile(
+    r"\b(?:weekly|every\s+week|per\s+week|har\s+hafte|hafte\s+me)\b",
+    re.IGNORECASE,
+)
+_YEARLY_PERIOD_RE = re.compile(
+    r"\b(?:yearly|annual|annually|every\s+year|per\s+year|saalana|har\s+saal)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_recurring_period(message: str) -> Literal["weekly", "monthly", "yearly"]:
+    """Detect weekly, yearly, or monthly recurring period from the user's message."""
+    if not isinstance(message, str):
+        return "monthly"
+    if _WEEKLY_PERIOD_RE.search(message):
+        return "weekly"
+    if _YEARLY_PERIOD_RE.search(message):
+        return "yearly"
+    return "monthly"
+
+
+def _is_recurring_rule_candidate(transaction: dict[str, Any]) -> bool:
+    return (
+        transaction.get("frequency") in {"recurring", "variable_recurring"}
+        and transaction.get("type") in {"expense", "income"}
+    )
+
+
+def _start_recurring_rule_confirmation(
+    transaction: dict[str, Any],
+    original_message: str,
+    month: str | None,
+    conversation_id: str,
+    *,
+    prefix_text: str = "",
+    transactions_added: int | None = None,
+) -> dict[str, Any]:
+    description = clean_goal_name(str(transaction.get("description") or "").strip())
+    if not description:
+        description = str(transaction.get("category") or transaction.get("type") or "Recurring payment").strip()
+    tx_type = str(transaction["type"])
+    amount = float(transaction["amount"])
+    category = transaction.get("category")
+    is_variable = transaction.get("frequency") == "variable_recurring"
+    period = detect_recurring_period(original_message)
+    today_d = recurring_db.today_ist()
+    raw_date = transaction.get("date")
+    start_date_str = str(raw_date).strip() if raw_date is not None and str(raw_date).strip() else today_d.isoformat()
+
+    norm_desc = normalize_goal_name(description)
+    active_rules = get_recurring_rules(status="active")
+    existing = next(
+        (
+            r for r in active_rules
+            if r["normalized_description"] == norm_desc
+            and r["frequency"] == period
+            and r["type"] == tx_type
+        ),
+        None,
+    )
+    if existing is not None:
+        pending_workflows.clear(conversation_id)
+        due_text = _format_recurring_due_date(existing["next_due_date"])
+        payload: dict[str, Any] = {
+            "response": (
+                f"{prefix_text}A {period} {tx_type} rule for {existing['description']} "
+                f"already exists (next due {due_text})."
+            ),
+            "conversation_id": conversation_id,
+        }
+        if transactions_added:
+            payload["transactions_added"] = transactions_added
+        return payload
+
+    pending_workflows.save(
+        conversation_id,
+        PendingWorkflow(
+            kind="recurring_rule_confirm",
+            original_message=original_message,
+            month=month,
+            slots={
+                "description": description,
+                "amount": amount,
+                "type": tx_type,
+                "category": category,
+                "frequency": period,
+                "start_date": start_date_str,
+                "is_variable": is_variable,
+            },
+            missing_fields=["confirmation"],
+        ),
+    )
+
+    due_label = _format_recurring_due_date(start_date_str)
+    amount_text = format_amount(amount)
+    if is_variable:
+        prompt = (
+            f"Add {description}, ~{amount_text} {period} ({tx_type}, estimate), "
+            f"starting {due_label}? This is an estimate and will NOT be posted automatically — "
+            "you log each bill yourself. Reply yes to add or no to cancel."
+        )
+    else:
+        period_unit = {"weekly": "week", "monthly": "month", "yearly": "year"}[period]
+        prompt = (
+            f"Add {description}, {amount_text} {period} ({tx_type}), "
+            f"starting {due_label}? It will be posted automatically each {period_unit}. "
+            "Reply yes to add or no to cancel."
+        )
+        if date.fromisoformat(start_date_str) < today_d:
+            prompt += " This will also add the past payments up to today."
+
+    payload = {
+        "response": f"{prefix_text}{prompt}",
+        "pending_workflow": "recurring_rule_confirm",
+        "conversation_id": conversation_id,
+    }
+    if transactions_added:
+        payload["transactions_added"] = transactions_added
+    return payload
+
+
 def _advance_transaction_workflow(
     conversation_id: str,
     original_message: str,
@@ -441,9 +565,11 @@ def _advance_transaction_workflow(
     transactions_added: int | None = None,
     pending_invalid_dates: list[dict[str, Any]] | None = None,
     pending_missing_amounts: list[dict[str, Any]] | None = None,
+    pending_recurring: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     remaining_invalid_dates = list(pending_invalid_dates or [])
     remaining_missing_amounts = list(pending_missing_amounts or [])
+    remaining_recurring = list(pending_recurring or [])
     if pending_duplicates:
         pending_workflows.save(
             conversation_id,
@@ -457,6 +583,7 @@ def _advance_transaction_workflow(
                     "pending_duplicates": pending_duplicates[1:],
                     "pending_invalid_dates": remaining_invalid_dates,
                     "pending_missing_amounts": remaining_missing_amounts,
+                    "pending_recurring": remaining_recurring,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["confirmation"],
@@ -484,6 +611,7 @@ def _advance_transaction_workflow(
                     "pending_duplicates": pending_duplicates,
                     "pending_invalid_dates": remaining_invalid_dates,
                     "pending_missing_amounts": remaining_missing_amounts[1:],
+                    "pending_recurring": remaining_recurring,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["amount"],
@@ -511,6 +639,7 @@ def _advance_transaction_workflow(
                     "pending_duplicates": pending_duplicates,
                     "pending_invalid_dates": remaining_invalid_dates,
                     "pending_missing_amounts": remaining_missing_amounts,
+                    "pending_recurring": remaining_recurring,
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["description"],
@@ -539,6 +668,7 @@ def _advance_transaction_workflow(
                     "pending_duplicates": pending_duplicates,
                     "pending_invalid_dates": remaining_invalid_dates[1:],
                     "pending_missing_amounts": remaining_missing_amounts,
+                    "pending_recurring": list(pending_recurring or []),
                     "has_saved_transactions": has_saved,
                 },
                 missing_fields=["date"],
@@ -552,6 +682,17 @@ def _advance_transaction_workflow(
         if transactions_added:
             payload["transactions_added"] = transactions_added
         return payload
+
+    remaining_recurring = list(pending_recurring or [])
+    if remaining_recurring:
+        return _start_recurring_rule_confirmation(
+            remaining_recurring[0],
+            original_message,
+            month,
+            conversation_id,
+            prefix_text=prefix_text,
+            transactions_added=transactions_added,
+        )
 
     pending_workflows.clear(conversation_id)
     payload = {
@@ -1016,6 +1157,12 @@ def build_dropped_workflow_notice(workflow: PendingWorkflow) -> str:
             return f"I dropped the earlier contribution question for {goal_name}."
         return "I dropped the earlier goal contribution question."
 
+    if workflow.kind == "recurring_rule_confirm":
+        desc = (workflow.slots.get("description") or "").strip()
+        if desc:
+            return f"I dropped the earlier recurring payment confirmation for {desc}."
+        return "I dropped the earlier recurring payment confirmation."
+
     return "I dropped the earlier question."
 
 
@@ -1040,6 +1187,8 @@ def handle_pending_workflow(
             msg = "Okay, I did not delete that transaction."
         elif workflow.kind == "goal_name_choice":
             msg = "Okay, I did not create or change any goal."
+        elif workflow.kind == "recurring_rule_confirm":
+            msg = "Okay, I did not add that recurring rule."
         else:
             msg = "Okay, I cancelled that request."
         return {
@@ -1053,6 +1202,7 @@ def handle_pending_workflow(
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
         remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
         remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
+        remaining_recurring = list(workflow.slots.get("pending_recurring") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
 
         amount = parse_money_amount(cleaned_reply)
@@ -1074,6 +1224,7 @@ def handle_pending_workflow(
                 has_saved=has_saved,
                 pending_invalid_dates=remaining_invalid_dates,
                 pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=remaining_recurring,
             )
 
         raw_date = transaction.get("date")
@@ -1089,8 +1240,22 @@ def handle_pending_workflow(
                     has_saved=has_saved,
                     pending_invalid_dates=[transaction, *remaining_invalid_dates],
                     pending_missing_amounts=remaining_missing_amounts,
+                    pending_recurring=remaining_recurring,
                 )
             transaction["date"] = normalized_date
+
+        if _is_recurring_rule_candidate(transaction):
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining_desc,
+                pending_dups,
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=[transaction, *remaining_recurring],
+            )
 
         prepare_transaction(transaction)
         existing_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
@@ -1104,6 +1269,7 @@ def handle_pending_workflow(
                 has_saved=has_saved,
                 pending_invalid_dates=remaining_invalid_dates,
                 pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=remaining_recurring,
             )
 
         add_transaction(transaction)
@@ -1118,6 +1284,7 @@ def handle_pending_workflow(
             transactions_added=1,
             pending_invalid_dates=remaining_invalid_dates,
             pending_missing_amounts=remaining_missing_amounts,
+            pending_recurring=remaining_recurring,
         )
 
     if workflow.kind == "transaction_date":
@@ -1126,6 +1293,7 @@ def handle_pending_workflow(
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
         remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
         remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
+        remaining_recurring = list(workflow.slots.get("pending_recurring") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
 
         normalized_date, date_error = validate_chat_transaction_date(cleaned_reply)
@@ -1147,6 +1315,20 @@ def handle_pending_workflow(
                 has_saved=has_saved,
                 pending_invalid_dates=remaining_invalid_dates,
                 pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=remaining_recurring,
+            )
+
+        if _is_recurring_rule_candidate(transaction):
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining_desc,
+                pending_dups,
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=[transaction, *remaining_recurring],
             )
 
         prepare_transaction(transaction)
@@ -1161,6 +1343,7 @@ def handle_pending_workflow(
                 has_saved=has_saved,
                 pending_invalid_dates=remaining_invalid_dates,
                 pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=remaining_recurring,
             )
 
         add_transaction(transaction)
@@ -1175,6 +1358,7 @@ def handle_pending_workflow(
             transactions_added=1,
             pending_invalid_dates=remaining_invalid_dates,
             pending_missing_amounts=remaining_missing_amounts,
+            pending_recurring=remaining_recurring,
         )
 
     if workflow.kind == "transaction_duplicate":
@@ -1229,6 +1413,7 @@ def handle_pending_workflow(
         pending_dups = list(workflow.slots.get("pending_duplicates") or [])
         remaining_invalid_dates = list(workflow.slots.get("pending_invalid_dates") or [])
         remaining_missing_amounts = list(workflow.slots.get("pending_missing_amounts") or [])
+        remaining_recurring = list(workflow.slots.get("pending_recurring") or [])
         has_saved = bool(workflow.slots.get("has_saved_transactions"))
         if not cleaned_reply:
             return {
@@ -1239,6 +1424,18 @@ def handle_pending_workflow(
             }
 
         transaction["description"] = cleaned_reply
+        if _is_recurring_rule_candidate(transaction):
+            return _advance_transaction_workflow(
+                conversation_id,
+                workflow.original_message,
+                workflow.month,
+                remaining,
+                pending_dups,
+                has_saved=has_saved,
+                pending_invalid_dates=remaining_invalid_dates,
+                pending_missing_amounts=remaining_missing_amounts,
+                pending_recurring=[transaction, *remaining_recurring],
+            )
         prepare_transaction(transaction)
         existing_keys = {_transaction_duplicate_key(t) for t in get_transactions()}
         if _transaction_duplicate_key(transaction) in existing_keys:
@@ -1575,6 +1772,78 @@ def handle_pending_workflow(
             }
         return {
             "response": "Reply yes to save, or no to cancel.",
+            "pending_workflow": workflow.kind,
+            "conversation_id": conversation_id,
+        }
+
+    if workflow.kind == "recurring_rule_confirm":
+        normalized = cleaned_reply.rstrip(".!").strip().lower()
+        if normalized in {"yes", "y"}:
+            pending_workflows.clear(conversation_id)
+            slots = workflow.slots
+            try:
+                rule_id = add_recurring_rule(
+                    description=slots["description"],
+                    amount=slots["amount"],
+                    type=slots["type"],
+                    category=slots.get("category"),
+                    frequency=slots["frequency"],
+                    start_date=slots["start_date"],
+                    is_variable=bool(slots.get("is_variable")),
+                )
+            except DuplicateRecurringRule as err:
+                return {
+                    "response": str(err),
+                    "conversation_id": conversation_id,
+                }
+            except ValueError as err:
+                return {
+                    "response": f"Could not add recurring rule: {err}",
+                    "conversation_id": conversation_id,
+                }
+
+            if slots.get("is_variable"):
+                rule = get_recurring_rule(rule_id)
+                due_text = (
+                    _format_recurring_due_date(rule["next_due_date"])
+                    if rule
+                    else _format_recurring_due_date(slots["start_date"])
+                )
+                return {
+                    "response": (
+                        f"Added variable recurring {slots['type']} rule: {slots['description']} "
+                        f"(estimated {format_amount(slots['amount'])} {slots['frequency']}). "
+                        f"Next due {due_text}. No transactions were posted automatically."
+                    ),
+                    "conversation_id": conversation_id,
+                }
+
+            posted_count = ensure_recurring_posted()
+            rule = get_recurring_rule(rule_id)
+            due_text = (
+                _format_recurring_due_date(rule["next_due_date"])
+                if rule
+                else _format_recurring_due_date(slots["start_date"])
+            )
+            payment_word = "payment" if posted_count == 1 else "payments"
+            return {
+                "response": (
+                    f"Added recurring {slots['type']} rule: {slots['description']} "
+                    f"({format_amount(slots['amount'])} {slots['frequency']}). "
+                    f"Posted {posted_count} {payment_word} now. Next due {due_text}."
+                ),
+                "conversation_id": conversation_id,
+            }
+
+        if normalized in {"no", "n"}:
+            pending_workflows.clear(conversation_id)
+            return {
+                "response": "Okay, I did not add that recurring rule.",
+                "conversation_id": conversation_id,
+            }
+
+        return {
+            "response": "Please reply 'yes' to add the recurring rule, or 'no' to cancel.",
             "pending_workflow": workflow.kind,
             "conversation_id": conversation_id,
         }
@@ -2448,6 +2717,19 @@ def _run_normal_chat(request: ChatRequest, conversation_id: str) -> dict[str, An
     ):
         intent = "affordability"
 
+    if intent == "recurring" and any(
+        isinstance(tx, dict)
+        and isinstance(tx.get("amount"), (int, float))
+        and not isinstance(tx.get("amount"), bool)
+        and tx["amount"] > 0
+        and isinstance(tx.get("description"), str)
+        and bool(tx["description"].strip())
+        and tx.get("type") in {"expense", "income"}
+        and tx.get("frequency") in {"recurring", "variable_recurring"}
+        for tx in (data.get("transactions") or [])
+    ):
+        intent = "add_transaction"
+
     response = _dispatch_chat_intent(request, data, intent, conversation_id)
     logger.info(
         "intent=%s elapsed_ms=%.1f",
@@ -2581,6 +2863,7 @@ def _dispatch_chat_intent(
         incomplete_transactions = []
         invalid_date_transactions = []
         missing_amount_transactions = []
+        recurring_transactions = []
         for transaction in transactions:
             apply_explicit_income_description(
                 transaction,
@@ -2599,6 +2882,8 @@ def _dispatch_chat_intent(
 
             if transaction_needs_description(transaction):
                 incomplete_transactions.append(transaction)
+            elif _is_recurring_rule_candidate(transaction):
+                recurring_transactions.append(transaction)
             else:
                 complete_transactions.append(prepare_transaction(transaction))
 
@@ -2635,6 +2920,24 @@ def _dispatch_chat_intent(
                 transactions_added=len(non_duplicates) or None,
                 pending_invalid_dates=invalid_date_transactions,
                 pending_missing_amounts=missing_amount_transactions,
+                pending_recurring=recurring_transactions,
+            )
+
+        if recurring_transactions:
+            prefix = ""
+            if non_duplicates:
+                saved_parts = ", ".join(
+                    f"{t['description']} ({format_amount(t['amount'])})"
+                    for t in non_duplicates
+                )
+                prefix = f"Saved {saved_parts}. "
+            return _start_recurring_rule_confirmation(
+                recurring_transactions[0],
+                request.message,
+                request.month,
+                conversation_id,
+                prefix_text=prefix,
+                transactions_added=len(non_duplicates) or None,
             )
 
         added_transactions = non_duplicates
